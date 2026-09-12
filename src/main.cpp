@@ -10,6 +10,9 @@
 #include <Preferences.h>
 #include <libssh_esp32.h>
 #include <libssh/libssh.h>
+#include <BleKeyboard.h>          // BLE HID keyboard mode (USE_NIMBLE from build_flags)
+#include <NimBLEDevice.h>         // for deleteAllBonds() (clear pairings)
+#include <WireGuard-ESP32.h>      // WireGuard VPN client (single-peer tunnel to the hub)
 #include "ST7305_U8g2.h"
 
 // ---------- pins ----------
@@ -50,7 +53,7 @@ struct TermFont { const uint8_t *font; int w; int h; const char *name; };
 extern const TermFont TERM_FONTS[];
 
 // ---------- key bindings ----------
-static constexpr uint8_t KEY_ESC   = 0x1B;
+static constexpr uint8_t CK_ESC    = 0x1B;   // CardKB Esc (ASCII). NB: BleKeyboard.h has its own KEY_ESC=0xB1.
 static constexpr uint8_t KEY_ENTER = 0x0D;
 static constexpr uint8_t KEY_BKSP  = 0x08;
 static constexpr uint8_t KEY_LEFT  = 0xB4;
@@ -77,6 +80,42 @@ static int known_count = 0;
 static Preferences prefs;
 static WiFiMulti wifi_multi;
 static bool wifi_multi_dirty = true;
+
+// ---------- BLE HID keyboard: shared state (typing app + Settings both touch it) ----------
+static BleKeyboard ble_kbd("RLCD Deck", "DIY", 100);
+static bool   ble_inited = false;
+static String bt_devname = "RLCD Deck";   // advertised name (editable in Settings)
+static bool   bt_enabled = true;          // master on/off for BLE advertising
+
+static void bt_cfg_load()
+{
+  prefs.begin("settings", true);
+  bt_devname = prefs.getString("btname", "RLCD Deck");
+  bt_enabled = prefs.getUChar("bten", 1) != 0;
+  prefs.end();
+  if (bt_devname.length() == 0) bt_devname = "RLCD Deck";
+}
+static void bt_cfg_save()
+{
+  prefs.begin("settings", false);
+  prefs.putString("btname", bt_devname);
+  prefs.putUChar("bten", bt_enabled ? 1 : 0);
+  prefs.end();
+}
+static void bt_ble_stop()                 // fully stop the stack (frees the radio)
+{
+  if (ble_inited) { ble_kbd.end(); ble_inited = false; }
+}
+static void bt_ble_start()                // (re)start advertising with the current name
+{
+  if (!bt_enabled) return;
+  if (!ble_inited) { ble_kbd.setName(bt_devname.c_str()); ble_kbd.begin(); ble_inited = true; }
+}
+static void bt_forget_bonds()             // clear stored pairings (bonds)
+{
+  bt_ble_start();                         // NimBLE must be up to touch the bond store
+  if (ble_inited) NimBLEDevice::deleteAllBonds();
+}
 
 static void wifi_persist()
 {
@@ -149,6 +188,164 @@ static void wifi_rebuild_multi()
     wifi_multi.addAP(known[i].ssid.c_str(), known[i].pass.c_str());
   }
   wifi_multi_dirty = false;
+}
+
+// ============================================================================
+//   WIREGUARD VPN  (single-peer tunnel to a public hub — see CLAUDE.md §4)
+//   Home is behind CGNAT (GigaCube), so both ends only dial out; a public
+//   WG hub (Oracle Free Tier) is the rendezvous. The deck dials the hub and
+//   reaches the Mac at its WG address. Keys are provisioned over USB serial
+//   ("wg set ..."), not the CardKB — 44-char base64 is unusable by hand.
+// ============================================================================
+
+// Compile-time fallbacks (optional, via build_flags -DWG_DEF_*). Empty by default
+// so NVS values always win once provisioned.
+#ifndef WG_DEF_PRIV
+#define WG_DEF_PRIV ""
+#endif
+#ifndef WG_DEF_PUB
+#define WG_DEF_PUB ""
+#endif
+#ifndef WG_DEF_EP
+#define WG_DEF_EP ""
+#endif
+#ifndef WG_DEF_PORT
+#define WG_DEF_PORT 51820
+#endif
+#ifndef WG_DEF_IP
+#define WG_DEF_IP "10.13.13.3"
+#endif
+
+struct WgConf {
+  bool     enabled  = false;
+  String   priv;                 // deck private key (base64)
+  String   pub;                  // hub public key (base64)
+  String   endpoint;             // hub host / public IP
+  uint16_t port     = 51820;
+  String   local_ip = WG_DEF_IP; // deck's address inside the WG net
+};
+static WgConf     wg_conf;
+static WireGuard  wg;
+static bool       wg_up = false;
+
+static bool wg_configured()
+{
+  return wg_conf.priv.length() && wg_conf.pub.length() && wg_conf.endpoint.length();
+}
+
+static void wg_load()
+{
+  prefs.begin("wg", true);
+  wg_conf.enabled  = prefs.getBool("en", false);
+  wg_conf.priv     = prefs.getString("priv", WG_DEF_PRIV);
+  wg_conf.pub      = prefs.getString("pub",  WG_DEF_PUB);
+  wg_conf.endpoint = prefs.getString("ep",   WG_DEF_EP);
+  wg_conf.port     = prefs.getUShort("port", WG_DEF_PORT);
+  wg_conf.local_ip = prefs.getString("ip",   WG_DEF_IP);
+  prefs.end();
+  if (wg_conf.local_ip.length() == 0) wg_conf.local_ip = WG_DEF_IP;
+}
+
+static void wg_save()
+{
+  prefs.begin("wg", false);
+  prefs.putBool("en", wg_conf.enabled);
+  prefs.putString("priv", wg_conf.priv);
+  prefs.putString("pub",  wg_conf.pub);
+  prefs.putString("ep",   wg_conf.endpoint);
+  prefs.putUShort("port", wg_conf.port);
+  prefs.putString("ip",   wg_conf.local_ip);
+  prefs.end();
+}
+
+static void wg_teardown()
+{
+  if (wg_up || wg.is_initialized()) {
+    wg.end();
+    wg_up = false;
+    Serial.println("[wg] down");
+  }
+}
+
+// Idempotent: bring the tunnel up once WiFi and wall-clock are ready.
+// Order matters — WG's handshake carries a tai64n timestamp, so we wait for NTP.
+static void wg_ensure()
+{
+  if (!wg_conf.enabled || !wg_configured())    { wg_teardown(); return; }
+  if (WiFi.status() != WL_CONNECTED)           { wg_teardown(); return; }  // roaming → drop
+  if (wg_up) return;
+  if (time(nullptr) < 1577836800L) return;     // < 2020-01-01 → NTP not synced yet
+
+  IPAddress local;
+  if (!local.fromString(wg_conf.local_ip)) local.fromString(WG_DEF_IP);
+
+  Serial.printf("[wg] begin -> %s:%u as %s\r\n",
+                wg_conf.endpoint.c_str(), wg_conf.port, wg_conf.local_ip.c_str());
+  wg_up = wg.begin(local,
+                   wg_conf.priv.c_str(),
+                   wg_conf.endpoint.c_str(),
+                   wg_conf.pub.c_str(),
+                   wg_conf.port);
+  Serial.printf("[wg] begin %s\r\n", wg_up ? "ok" : "FAILED");
+}
+
+// --- USB-serial provisioning: "wg set priv=.. pub=.. ep=.. port=.. ip=.." etc ---
+static void wg_apply_kv(const String &key, const String &val)
+{
+  if      (key == "priv") wg_conf.priv     = val;
+  else if (key == "pub")  wg_conf.pub      = val;
+  else if (key == "ep")   wg_conf.endpoint = val;
+  else if (key == "port") wg_conf.port     = (uint16_t)val.toInt();
+  else if (key == "ip")   wg_conf.local_ip = val;
+}
+
+static void wg_serial_exec(const String &line)
+{
+  if (!line.startsWith("wg")) return;
+  String rest = line.substring(2); rest.trim();
+
+  if (rest == "show") {
+    Serial.printf("[wg] enabled=%d up=%d ep=%s:%u ip=%s priv=%s pub=%s\r\n",
+      wg_conf.enabled, wg_up, wg_conf.endpoint.c_str(), wg_conf.port,
+      wg_conf.local_ip.c_str(),
+      wg_conf.priv.length() ? "(set)" : "(empty)",
+      wg_conf.pub.length()  ? "(set)" : "(empty)");
+    return;
+  }
+  if (rest == "on")    { wg_conf.enabled = true;  wg_save(); wg_ensure();   Serial.println("[wg] enabled"); return; }
+  if (rest == "off")   { wg_conf.enabled = false; wg_save(); wg_teardown(); Serial.println("[wg] disabled"); return; }
+  if (rest == "clear") { wg_conf = WgConf(); wg_save(); wg_teardown();      Serial.println("[wg] cleared"); return; }
+  if (rest.startsWith("set")) {
+    String kv = rest.substring(3); kv.trim();
+    int start = 0;
+    while (start < (int)kv.length()) {
+      int sp = kv.indexOf(' ', start);
+      String tok = (sp < 0) ? kv.substring(start) : kv.substring(start, sp);
+      tok.trim();
+      if (tok.length()) {
+        int eq = tok.indexOf('=');       // split on FIRST '=' so base64 padding survives
+        if (eq > 0) wg_apply_kv(tok.substring(0, eq), tok.substring(eq + 1));
+      }
+      if (sp < 0) break;
+      start = sp + 1;
+    }
+    wg_save();
+    Serial.println("[wg] saved (use 'wg on' to enable)");
+    return;
+  }
+  Serial.println("[wg] cmds: set priv= pub= ep= port= ip= | on | off | show | clear");
+}
+
+static void wg_serial_poll()
+{
+  static String line;
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') { if (line.length()) { wg_serial_exec(line); line = ""; } continue; }
+    line += c;
+    if (line.length() > 400) line = "";   // overflow guard
+  }
 }
 
 // ============================================================================
@@ -255,7 +452,7 @@ static void terminal_render()
 //   SETTINGS APP with WiFi setup state machine
 // ============================================================================
 
-enum SettState { SS_MAIN, SS_WIFI, SS_SENSORS, SS_TZ, SS_FONT, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN };
+enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_TZ, SS_FONT, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME };
 
 // --- time zone catalogue ---
 struct TzEntry { const char *name; int offset_s; };
@@ -342,9 +539,9 @@ static void shtc3_read()
 static void settings_enter() { ss = SS_MAIN; sett_last_sensor_ms = 0; }
 
 // --- Settings top-level menu (SS_MAIN) ---
-static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "Sensors", "Time zone", "Font",  "About" };
-static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF2C9,    0xF017,      0xF031,  0xF05A };
-static constexpr int SS_MAIN_N = 5;
+static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "VPN",   "Bluetooth", "Sensors", "Time zone", "Font",  "About" };
+static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF023,  0xF293,      0xF2C9,    0xF017,      0xF031,  0xF05A };
+static constexpr int SS_MAIN_N = 7;
 static int main_sel = 0;
 
 // Draw a menu row: optional icon + label; invert-selected background.
@@ -723,6 +920,70 @@ static void ss_render_result()
   u8g2->sendBuffer();
 }
 
+// --- Bluetooth settings (SS_BT) ---
+static const char *SS_BT_ITEMS[] = { "Device name", "BLE", "Forget pairings" };
+static constexpr int SS_BT_N = 3;
+static const uint16_t SS_BT_ICONS[] = { 0xF02B, 0xF293, 0xF1F8 };   // tag, bluetooth, trash
+static int    bt_menu_sel = 0;
+static String bt_name_input;                 // scratch for name editing
+static String bt_msg;                        // transient status ("Pairings cleared")
+static uint32_t bt_msg_ms = 0;
+
+static void ss_render_bt()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Bluetooth");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int y = 76; char buf[80];
+  bool conn = ble_kbd.isConnected();
+  const char *st = !bt_enabled ? "off" : (conn ? "connected" : "advertising");
+  snprintf(buf, sizeof(buf), "Status: %s", st);
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+  snprintf(buf, sizeof(buf), "Name:   %s", bt_devname.c_str());
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+  if (bt_msg.length() && millis() - bt_msg_ms < 3000) {
+    u8g2->drawStr(LEFT_PAD, y, bt_msg.c_str());
+  }
+  y += ROW_H + 2;
+
+  u8g2->drawHLine(0, y + 2, SCREEN_W); y += 26;
+  for (int i = 0; i < SS_BT_N; i++) {
+    char label[40];
+    if (i == 1) snprintf(label, sizeof(label), "BLE: %s", bt_enabled ? "on" : "off");
+    else        snprintf(label, sizeof(label), "%s", SS_BT_ITEMS[i]);
+    draw_menu_row(y, 24, i == bt_menu_sel, SS_BT_ICONS[i], label);
+    y += 28;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+static void ss_render_bt_name()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Device name");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  u8g2->drawStr(LEFT_PAD, 90, "name:");
+  String vis = bt_name_input;
+  int max_input = (SCREEN_W - 2 * LEFT_PAD - 6 * COL_W) / COL_W;
+  if ((int)vis.length() > max_input) vis = vis.substring(vis.length() - max_input);
+  u8g2->drawStr(LEFT_PAD + 6 * COL_W, 90, vis.c_str());
+  if ((millis() / 500) % 2) {
+    int cx = LEFT_PAD + (6 + (int)vis.length()) * COL_W;
+    u8g2->drawStr(cx, 90, "_");
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] save   [Esc] cancel");
+  u8g2->sendBuffer();
+}
+
 static bool settings_key(uint8_t k)
 {
   switch (ss) {
@@ -731,28 +992,30 @@ static bool settings_key(uint8_t k)
       if (k == KEY_DOWN) { main_sel = (main_sel + 1) % SS_MAIN_N; return true; }
       if (k == KEY_ENTER) {
         switch (main_sel) {
-          case 0: wifi_sel = 0; ss = SS_WIFI;    return true;
-          case 1:               ss = SS_SENSORS; return true;
-          case 2:               ss = SS_TZ;      return true;
-          case 3:               ss = SS_FONT;    return true;
-          case 4:               ss = SS_MAIN;    return true; // "About" placeholder
+          case 0: wifi_sel = 0;   ss = SS_WIFI;    return true;
+          case 1:                 ss = SS_VPN;     return true;
+          case 2: bt_menu_sel = 0; ss = SS_BT;     return true;
+          case 3:                 ss = SS_SENSORS; return true;
+          case 4:                 ss = SS_TZ;      return true;
+          case 5:                 ss = SS_FONT;    return true;
+          case 6:                 ss = SS_MAIN;    return true; // "About" placeholder
         }
       }
       return false;                              // Esc → launcher
     case SS_SENSORS:
-      if (k == KEY_ESC) { ss = SS_MAIN; }
+      if (k == CK_ESC) { ss = SS_MAIN; }
       return true;
     case SS_TZ:
       if (k == KEY_UP   && tz_sel > 0)        tz_sel--;
       if (k == KEY_DOWN && tz_sel < TZ_N - 1) tz_sel++;
       if (k == KEY_ENTER) { tz_apply(tz_sel); tz_save(); ss = SS_MAIN; }
-      if (k == KEY_ESC)   { ss = SS_MAIN; }
+      if (k == CK_ESC)   { ss = SS_MAIN; }
       return true;
     case SS_FONT:
       if (k == KEY_UP   && term_font_sel > 0)               term_font_sel--;
       if (k == KEY_DOWN && term_font_sel < TERM_FONT_N - 1) term_font_sel++;
       if (k == KEY_ENTER) { term_apply_font(term_font_sel); term_font_save(); ss = SS_MAIN; }
-      if (k == KEY_ESC)   { ss = SS_MAIN; }
+      if (k == CK_ESC)   { ss = SS_MAIN; }
       return true;
     case SS_WIFI:
       if (k == KEY_UP)   { wifi_sel = (wifi_sel - 1 + SS_WIFI_N) % SS_WIFI_N; }
@@ -762,7 +1025,15 @@ static bool settings_key(uint8_t k)
         else if (wifi_sel == 1) { known_sel = 0; ss = SS_KNOWN; }
         else                    { ss = SS_MAIN; }
       }
-      if (k == KEY_ESC) { ss = SS_MAIN; }
+      if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_VPN:
+      if (k == KEY_ENTER) {
+        wg_conf.enabled = !wg_conf.enabled;
+        wg_save();
+        if (wg_conf.enabled) wg_ensure(); else wg_teardown();
+      }
+      if (k == CK_ESC) { ss = SS_MAIN; }
       return true;
     case SS_KNOWN:
       if (k == KEY_UP && known_sel > 0) { known_sel--; }
@@ -775,10 +1046,10 @@ static bool settings_key(uint8_t k)
           WiFi.disconnect(false, true);
         }
       }
-      if (k == KEY_ESC) { ss = SS_WIFI; }
+      if (k == CK_ESC) { ss = SS_WIFI; }
       return true;
     case SS_SCAN:
-      if (k == KEY_ESC) { WiFi.scanDelete(); ss = SS_WIFI; return true; }
+      if (k == CK_ESC) { WiFi.scanDelete(); ss = SS_WIFI; return true; }
       return true;
     case SS_PICK: {
       int n = WiFi.scanComplete();
@@ -798,7 +1069,7 @@ static bool settings_key(uint8_t k)
         }
       }
       if (k == 'r' || k == 'R') { start_scan(); }
-      if (k == KEY_ESC) { WiFi.scanDelete(); ss = SS_WIFI; }
+      if (k == CK_ESC) { WiFi.scanDelete(); ss = SS_WIFI; }
       return true;
     }
     case SS_PASS:
@@ -808,20 +1079,89 @@ static bool settings_key(uint8_t k)
         start_connect();
       } else if (k == KEY_LEFT) {
         pass_show = !pass_show;
-      } else if (k == KEY_ESC) {
+      } else if (k == CK_ESC) {
         ss = SS_PICK;
       } else if (k >= 32 && k < 127) {
         pass_input += (char)k;
       }
       return true;
     case SS_CONNECT:
-      if (k == KEY_ESC) { WiFi.disconnect(false, true); ss = SS_WIFI; }
+      if (k == CK_ESC) { WiFi.disconnect(false, true); ss = SS_WIFI; }
       return true;
     case SS_RESULT:
-      if (k == KEY_ENTER || k == KEY_ESC) { ss = SS_WIFI; }
+      if (k == KEY_ENTER || k == CK_ESC) { ss = SS_WIFI; }
+      return true;
+    case SS_BT:
+      if (k == KEY_UP)   { bt_menu_sel = (bt_menu_sel - 1 + SS_BT_N) % SS_BT_N; }
+      if (k == KEY_DOWN) { bt_menu_sel = (bt_menu_sel + 1) % SS_BT_N; }
+      if (k == KEY_ENTER) {
+        if (bt_menu_sel == 0) {                 // edit device name
+          bt_name_input = bt_devname; ss = SS_BT_NAME;
+        } else if (bt_menu_sel == 1) {          // toggle BLE on/off
+          bt_enabled = !bt_enabled; bt_cfg_save();
+          if (bt_enabled) bt_ble_start(); else bt_ble_stop();
+        } else {                                // forget pairings
+          bt_forget_bonds();
+          bt_msg = "Pairings cleared"; bt_msg_ms = millis();
+        }
+      }
+      if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_BT_NAME:
+      if (k == KEY_BKSP || k == 0x7F) {
+        if (bt_name_input.length() > 0) bt_name_input.remove(bt_name_input.length() - 1);
+      } else if (k == KEY_ENTER) {
+        bt_devname = bt_name_input.length() ? bt_name_input : String("RLCD Deck");
+        bt_cfg_save();
+        bt_ble_stop();                          // re-advertise with the new name on next use
+        bt_ble_start();
+        ss = SS_BT;
+      } else if (k == CK_ESC) {
+        ss = SS_BT;
+      } else if (k >= 32 && k < 127 && bt_name_input.length() < 24) {
+        bt_name_input += (char)k;
+      }
       return true;
   }
   return false;
+}
+
+// --- VPN status + toggle (SS_VPN). Keys are provisioned over USB serial. ---
+static void ss_render_vpn()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "VPN");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int y = 78; char buf[80];
+
+  const char *st;
+  if      (!wg_conf.enabled)              st = "disabled";
+  else if (!wg_configured())              st = "not configured";
+  else if (WiFi.status() != WL_CONNECTED) st = "no wifi";
+  else if (wg_up)                         st = "up";
+  else                                    st = "connecting...";
+  snprintf(buf, sizeof(buf), "Status: %s", st);
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 4;
+
+  snprintf(buf, sizeof(buf), "Peer:  %s:%u",
+           wg_conf.endpoint.length() ? wg_conf.endpoint.c_str() : "(unset)", wg_conf.port);
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+  snprintf(buf, sizeof(buf), "Addr:  %s", wg_conf.local_ip.c_str());
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+  snprintf(buf, sizeof(buf), "Keys:  %s",
+           wg_configured() ? "provisioned" : "via USB: wg set ...");
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 10;
+
+  u8g2->drawHLine(0, y - 8, SCREEN_W);
+  draw_menu_row(y + 14, 24, true, 0xF023,
+                wg_conf.enabled ? "Turn VPN off" : "Turn VPN on");
+
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] toggle  [Esc] back");
+  u8g2->sendBuffer();
 }
 
 static void settings_render()
@@ -836,12 +1176,15 @@ static void settings_render()
     case SS_TZ:      ss_render_tz();      break;
     case SS_FONT:    ss_render_font();    break;
     case SS_WIFI:    ss_render_wifi();    break;
+    case SS_VPN:     ss_render_vpn();     break;
     case SS_SCAN:    ss_render_scanning();break;
     case SS_PICK:    ss_render_pick();    break;
     case SS_KNOWN:   ss_render_known();   break;
     case SS_PASS:    ss_render_pass();    break;
     case SS_CONNECT: ss_render_connect(); break;
     case SS_RESULT:  ss_render_result();  break;
+    case SS_BT:      ss_render_bt();      break;
+    case SS_BT_NAME: ss_render_bt_name(); break;
   }
 }
 
@@ -1702,11 +2045,11 @@ static bool sha_key(uint8_t k)
         sha_erase(sh_list_sel);
         if (sh_list_sel >= sha_count) sh_list_sel = max(0, sha_count - 1 + 1);
       }
-      if (k == KEY_ESC) return false;   // → launcher
+      if (k == CK_ESC) return false;   // → launcher
       return true;
     }
     case SH_FORM: {
-      if (k == KEY_ESC) { sh = SH_LIST; return true; }
+      if (k == CK_ESC) { sh = SH_LIST; return true; }
       if (k == KEY_UP)   { if (sh_form_field > 0) sh_form_field--; return true; }
       if (k == KEY_DOWN) { if (sh_form_field < F_N - 1) sh_form_field++; return true; }
       if (k == KEY_LEFT && sh_form_field == F_PASS) { sh_form_pass_show = !sh_form_pass_show; return true; }
@@ -1752,10 +2095,10 @@ static bool sha_key(uint8_t k)
       return true;
     }
     case SH_CONNECTING:
-      if (k == KEY_ESC) { sha_stop(); sh = SH_LIST; return true; }
+      if (k == CK_ESC) { sha_stop(); sh = SH_LIST; return true; }
       return true;
     case SH_SESSION: {
-      if (k == KEY_ESC) {
+      if (k == CK_ESC) {
         // Single Esc goes to the remote (needed inside vim/less/claude).
         // Double-tap Esc within 400ms exits back to the SSH list.
         static uint32_t last_esc_ms = 0;
@@ -1818,7 +2161,7 @@ static bool sha_key(uint8_t k)
       return true;
     }
     case SH_ERROR:
-      if (k == KEY_ENTER || k == KEY_ESC) { sh = SH_LIST; }
+      if (k == KEY_ENTER || k == CK_ESC) { sh = SH_LIST; }
       return true;
   }
   return false;
@@ -1836,6 +2179,163 @@ static void sha_render()
 }
 
 // ============================================================================
+//   BLUETOOTH HID KEYBOARD APP
+//   Deck acts as a BLE keyboard for a phone. CardKB keystrokes -> BLE HID.
+//   Screen shows a local echo of what we've sent (the phone's cursor may be
+//   anywhere, so this is feedback that input is flowing, not a mirror of it).
+//   Reuses the sticky Ctrl/Shift model (Tab/Space double-tap) from the SSH app.
+// ============================================================================
+
+// ble_kbd / ble_inited / bt_devname / bt_enabled and the bt_ble_* helpers are
+// declared near the top (shared with Settings -> Bluetooth).
+
+static constexpr int BT_MAX_COLS = (SCREEN_W - 2 * LEFT_PAD) / COL_W;
+static constexpr int BT_HISTORY  = 200;
+static String bt_history[BT_HISTORY];
+static int    bt_count = 0;
+static String bt_input;                 // current (not-yet-newlined) echo line
+
+static void bt_echo(char c)
+{
+  bt_input += c;
+  if ((int)bt_input.length() >= BT_MAX_COLS) {
+    bt_history[bt_count % BT_HISTORY] = bt_input;
+    bt_count++;
+    bt_input = "";
+  }
+}
+static void bt_newline()
+{
+  bt_history[bt_count % BT_HISTORY] = bt_input;
+  bt_count++;
+  bt_input = "";
+}
+static void bt_backspace()
+{
+  if (bt_input.length() > 0) bt_input.remove(bt_input.length() - 1);
+}
+
+static void bt_enter()
+{
+  bt_ble_start();                       // starts advertising with the configured name (no-op if BLE off)
+  if (bt_count == 0) {
+    bt_history[bt_count % BT_HISTORY] = "Pair in phone Bluetooth."; bt_count++;
+    bt_history[bt_count % BT_HISTORY] = "Tab x2 = Ctrl, +Space = lang."; bt_count++;
+    bt_history[bt_count % BT_HISTORY] = "Double-Esc = exit."; bt_count++;
+    bt_input = "";
+  }
+}
+
+static bool bt_key(uint8_t k)
+{
+  uint32_t now = millis();
+  bool conn = ble_kbd.isConnected();
+
+  // Esc: single Esc is sent to the phone; double-tap within 400ms exits.
+  if (k == CK_ESC) {
+    static uint32_t last_esc_ms = 0;
+    if (now - last_esc_ms < 400) { last_esc_ms = 0; return false; }   // → launcher
+    last_esc_ms = now;
+    if (conn) ble_kbd.write(KEY_ESC);   // BleKeyboard.h KEY_ESC (0xB1) → HID Esc to the phone
+    return true;
+  }
+
+  // Armed Ctrl → send Ctrl+<letter>, or Ctrl+Space to switch phone input language (iOS).
+  if (ctrl_sticky) {
+    ctrl_sticky = false;
+    if (k == 0x20) {   // Ctrl+Space = cycle input source on iOS
+      if (conn) { ble_kbd.press(KEY_LEFT_CTRL); ble_kbd.write(' '); ble_kbd.release(KEY_LEFT_CTRL); }
+      return true;
+    }
+    if ((k >= 'a' && k <= 'z') || (k >= 'A' && k <= 'Z')) {
+      char c = (k >= 'A' && k <= 'Z') ? (char)(k - 'A' + 'a') : (char)k;
+      if (conn) { ble_kbd.press(KEY_LEFT_CTRL); ble_kbd.write(c); ble_kbd.release(KEY_LEFT_CTRL); }
+      return true;
+    }
+    // other keys: Ctrl consumed, fall through to normal handling
+  }
+  // Armed Shift → uppercase / Shift+Tab.
+  if (shift_sticky) {
+    shift_sticky = false;
+    if (k == 0x09) {
+      if (conn) { ble_kbd.press(KEY_LEFT_SHIFT); ble_kbd.write(KEY_TAB); ble_kbd.release(KEY_LEFT_SHIFT); }
+      return true;
+    }
+    if (k >= 'a' && k <= 'z') { char c = (char)(k - 'a' + 'A'); if (conn) ble_kbd.write(c); bt_echo(c); return true; }
+    if (k >= 32 && k < 127)   { if (conn) ble_kbd.write((uint8_t)k); bt_echo((char)k); return true; }
+    // non-printable: Shift consumed, fall through
+  }
+
+  // Fn+Tab (0x8C) → Ctrl+C directly.
+  if (k == 0x8C) {
+    ctrl_sticky = false; shift_sticky = false;
+    if (conn) { ble_kbd.press(KEY_LEFT_CTRL); ble_kbd.write('c'); ble_kbd.release(KEY_LEFT_CTRL); }
+    return true;
+  }
+  // Tab: double-tap arms Ctrl; single tap = Tab.
+  if (k == 0x09) {
+    static uint32_t last_tab_ms = 0;
+    if (now - last_tab_ms < KEY_DBL_MS) { last_tab_ms = 0; ctrl_sticky = true; shift_sticky = false; return true; }
+    last_tab_ms = now; if (conn) ble_kbd.write(KEY_TAB); return true;
+  }
+  // Space: double-tap arms Shift; single tap = space.
+  if (k == 0x20) {
+    static uint32_t last_space_ms = 0;
+    if (now - last_space_ms < KEY_DBL_MS) { last_space_ms = 0; shift_sticky = true; ctrl_sticky = false; return true; }
+    last_space_ms = now; if (conn) ble_kbd.write(' '); bt_echo(' '); return true;
+  }
+
+  if (k == KEY_UP)    { if (conn) ble_kbd.write(KEY_UP_ARROW);    return true; }
+  if (k == KEY_DOWN)  { if (conn) ble_kbd.write(KEY_DOWN_ARROW);  return true; }
+  if (k == KEY_LEFT)  { if (conn) ble_kbd.write(KEY_LEFT_ARROW);  return true; }
+  if (k == KEY_RIGHT) { if (conn) ble_kbd.write(KEY_RIGHT_ARROW); return true; }
+  if (k == KEY_ENTER || k == 0x0A) { if (conn) ble_kbd.write(KEY_RETURN);    bt_newline();   return true; }
+  if (k == KEY_BKSP  || k == 0x7F) { if (conn) ble_kbd.write(KEY_BACKSPACE); bt_backspace(); return true; }
+  if (k >= 32 && k < 127)          { if (conn) ble_kbd.write((uint8_t)k);    bt_echo((char)k); return true; }
+  return true;
+}
+
+static void bt_render()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+
+  // Connection header (own line, so the shared status bar stays untouched).
+  u8g2->setFont(u8g2_font_7x14_tf);
+  bool conn = ble_kbd.isConnected();
+  char hdr[48];
+  const char *st = !bt_enabled ? "off (Settings>Bluetooth)"
+                               : (conn ? "connected" : "advertising...");
+  snprintf(hdr, sizeof(hdr), "BLE: %s", st);
+  u8g2->drawStr(LEFT_PAD, STATUS_H + 14, hdr);
+  int div_y = STATUS_H + 20;
+  u8g2->drawHLine(0, div_y, SCREEN_W);
+
+  // Echo buffer, auto-following the newest line.
+  int area_top = div_y + ROW_H;
+  int vis_rows = (SCREEN_H - div_y - 4) / ROW_H;
+  if (vis_rows < 1) vis_rows = 1;
+  int total = bt_count + 1;             // history + current input line
+  int first = max(0, total - vis_rows);
+  int y = area_top;
+  for (int i = first; i < total; i++) {
+    if (i < bt_count) {
+      u8g2->drawStr(LEFT_PAD, y, bt_history[i % BT_HISTORY].c_str());
+    } else {
+      // current input line + blinking cursor
+      String vis = bt_input;
+      if ((int)vis.length() > BT_MAX_COLS) vis = vis.substring(vis.length() - BT_MAX_COLS);
+      u8g2->drawStr(LEFT_PAD, y, vis.c_str());
+      if ((millis() / 500) % 2) {
+        int cx = LEFT_PAD + (int)vis.length() * COL_W;
+        u8g2->drawStr(cx, y, "_");
+      }
+    }
+    y += ROW_H;
+  }
+  u8g2->sendBuffer();
+}
+
+// ============================================================================
 //   LAUNCHER
 // ============================================================================
 
@@ -1843,9 +2343,11 @@ static App terminal_app = { "Terminal", "type + Enter + scroll",  0xF120,
                             terminal_enter, terminal_key, terminal_render };
 static App sha_app      = { "SSH",      "connect to a host",      0xF233,
                             sha_enter, sha_key, sha_render };
+static App btkbd_app    = { "BT Keyboard", "type to your phone",  0xF293,
+                            bt_enter, bt_key, bt_render };
 static App settings_app = { "Settings", "wifi + sensors + uptime", 0xF013,
                             settings_enter, settings_key, settings_render };
-static App *apps[] = { &terminal_app, &sha_app, &settings_app };
+static App *apps[] = { &terminal_app, &sha_app, &btkbd_app, &settings_app };
 static constexpr int N_APPS = sizeof(apps) / sizeof(apps[0]);
 
 static int launcher_sel = 0;
@@ -1889,11 +2391,18 @@ static void draw_status_bar()
     }
   }
 
-  // CTRL / SHIFT badges (if a sticky modifier is armed)
+  // VPN lock glyph, just left of the battery, when the tunnel is up.
+  if (wg_up) {
+    u8g2->setFont(u8g2_font_nerd15_tf);
+    u8g2->drawGlyph(SCREEN_W - 40, 14, 0xF023);
+  }
+
+  // CTRL / SHIFT badges (if a sticky modifier is armed). Shift left past the
+  // VPN glyph so they never overlap.
   if (ctrl_sticky || shift_sticky) {
     u8g2->setFont(u8g2_font_6x10_tf);
     int bw = 28;
-    int bx = SCREEN_W - 22 - bw - 4;
+    int bx = (wg_up ? SCREEN_W - 40 : SCREEN_W - 22) - bw - 4;
     u8g2->drawFrame(bx, 2, bw, STATUS_H - 4);
     u8g2->drawStr(bx + 2, STATUS_H - 5, ctrl_sticky ? "CTRL" : "SHFT");
   }
@@ -1978,6 +2487,8 @@ void setup()
   tz_apply(tz_sel);
   term_font_load();
   sha_load_all();
+  bt_cfg_load();
+  wg_load();
   libssh_begin();
   Serial.printf("[boot] %d saved wifi network(s)\r\n", known_count);
   if (known_count > 0) wifi_multi.run();
@@ -1993,7 +2504,7 @@ void loop()
   static uint32_t last_tap_ms = 0;
 
   auto dispatch_key = [](uint8_t k) {
-    if (current_app >= 0 && k == KEY_ESC) {
+    if (current_app >= 0 && k == CK_ESC) {
       bool kept = apps[current_app]->handle_key(k);
       if (!kept) current_app = -1;
     } else if (current_app < 0) {
@@ -2003,6 +2514,8 @@ void loop()
     }
     dirty = true;
   };
+
+  wg_serial_poll();          // USB-serial provisioning: "wg set ...", "wg on/off/show"
 
   Wire.requestFrom((uint8_t)CARDKB_ADDR, (uint8_t)1);
   if (Wire.available()) {
@@ -2016,7 +2529,7 @@ void loop()
 
       // Double-tap (same key within 300ms) starts repeat — but not for Esc, nor
       // Tab/Space, whose double-tap arms the Ctrl/Shift modifiers in the SSH app.
-      if (k != KEY_ESC && k != 0x09 && k != 0x20 &&
+      if (k != CK_ESC && k != 0x09 && k != 0x20 &&
           k == last_tap_key && (now - last_tap_ms) < 300) {
         repeat_key = k;
         repeat_next_ms = now + 200;      // first repeat after 200ms
@@ -2043,6 +2556,7 @@ void loop()
     last_multi_ms = millis();
     if (wifi_multi_dirty) wifi_rebuild_multi();
     if (known_count > 0 && WiFi.status() != WL_CONNECTED) wifi_multi.run();
+    wg_ensure();     // bring the VPN tunnel up/down alongside the wifi state
   }
 
   if (millis() - last_render_ms > 200) {
