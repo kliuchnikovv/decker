@@ -321,7 +321,7 @@ static void ss_render_main()
     y += 32;
   }
   u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "up/down + Enter   [Esc] back");
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
   u8g2->sendBuffer();
 }
 
@@ -399,7 +399,7 @@ static void ss_render_wifi()
     y += 28;
   }
   u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "up/down + Enter   [Esc] back");
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
   u8g2->sendBuffer();
 }
 
@@ -540,7 +540,7 @@ static void ss_render_pass()
   }
 
   u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 24,
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
                 pass_show ? "[Left] hide   [Enter] connect   [Esc] back"
                           : "[Left] show   [Enter] connect   [Esc] back");
   u8g2->sendBuffer();
@@ -783,6 +783,8 @@ static int sh_list_sel = 0;
 // form (edit / add) — 5 fields, ↑↓ moves cursor between fields, Enter on last submits
 enum SshField { F_NAME = 0, F_HOST, F_PORT, F_USER, F_PASS, F_N };
 static const char *SH_FIELD_LABEL[F_N] = { "name", "host", "port", "user", "pass" };
+static const uint16_t SH_FIELD_ICON[F_N] = { 0xF02B, 0xF0AC, 0xF0E7, 0xF007, 0xF023 };
+// tag, globe, bolt (~port), user, lock
 static SshConn sh_form;
 static int sh_form_field = 0;
 static bool sh_form_pass_show = false;
@@ -1056,7 +1058,7 @@ static void sh_render_list()
   }
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
-                "Enter=connect  e=edit  Bksp=del  Esc=back");
+                "[Enter] connect  [e] edit  [Bksp] del  [Esc] back");
   u8g2->sendBuffer();
 }
 
@@ -1077,23 +1079,32 @@ static void sh_render_form()
     vals[F_PASS] = "";
     for (int i = 0; i < (int)sh_form.pass.length(); i++) vals[F_PASS] += '*';
   }
+  int row_h = ROW_H + 4;
   for (int f = 0; f < F_N; f++) {
+    bool sel = (f == sh_form_field);
+    if (sel) {
+      u8g2->setDrawColor(1);
+      u8g2->drawBox(0, y - (ROW_H - 2), SCREEN_W, row_h);
+      u8g2->setDrawColor(0);
+    }
+    u8g2->setFont(u8g2_font_nerd15_tf);
+    u8g2->drawGlyph(LEFT_PAD, y, SH_FIELD_ICON[f]);
+    u8g2->setFont(u8g2_font_7x14_tf);
     char line[80];
-    const char *mark = (f == sh_form_field) ? ">" : " ";
-    snprintf(line, sizeof(line), "%s %-5s: %s", mark,
-             SH_FIELD_LABEL[f], vals[f].c_str());
-    u8g2->drawStr(LEFT_PAD, y, line);
-    if (f == sh_form_field && (millis() / 500) % 2) {
-      int cx = LEFT_PAD + (3 + 5 + 2 + (int)vals[f].length()) * COL_W;
+    snprintf(line, sizeof(line), "%-5s: %s", SH_FIELD_LABEL[f], vals[f].c_str());
+    u8g2->drawStr(LEFT_PAD + 24, y, line);
+    if (sel && (millis() / 500) % 2) {
+      int cx = LEFT_PAD + 24 + (5 + 2 + (int)vals[f].length()) * COL_W;
       u8g2->drawStr(cx, y, "_");
     }
-    y += ROW_H + 4;
+    if (sel) u8g2->setDrawColor(1);
+    y += row_h;
   }
   u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 24,
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
                 sh_form_field == F_PASS
-                  ? "[Enter] connect   [←] show   [↑↓] field   [Esc] back"
-                  : "[Enter] next   [↑↓] field   [Esc] back");
+                  ? "[Enter] connect  [left] show  [up/dn] field  [Esc] back"
+                  : "[Enter] next  [up/dn] field  [Esc] back");
   u8g2->sendBuffer();
 }
 
