@@ -1792,8 +1792,8 @@ static bool sha_key(uint8_t k)
         // Non-printable while armed — Shift consumed, fall through.
       }
 
-      // Fn+Tab (0x8C) → arm Ctrl modifier for the next key.
-      if (k == 0x8C) { ctrl_sticky = true; shift_sticky = false; return true; }
+      // Fn+Tab (0x8C) → send Ctrl+C directly (quick interrupt).
+      if (k == 0x8C) { ctrl_sticky = false; shift_sticky = false; sha_send("\x03"); return true; }
       // Tab: double-tap arms Ctrl; a single tap is autocomplete.
       if (k == 0x09) {
         static uint32_t last_tab_ms = 0;
