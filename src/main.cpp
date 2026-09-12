@@ -38,7 +38,16 @@ extern "C" const uint8_t u8g2_font_nerd15_tf[];
 
 static constexpr int STATUS_H = 18;
 static void draw_status_bar();
-static bool ctrl_sticky = false;      // shown in status bar
+static bool ctrl_sticky = false;      // armed Ctrl for next key (shown in status bar)
+static bool shift_sticky = false;     // armed Shift for next key (shown in status bar)
+
+// Forward decls for the font picker (needed by Settings handlers before real defs).
+static void term_apply_font(int idx);
+static void term_font_save();
+extern int  term_font_sel;
+extern const int TERM_FONT_N;
+struct TermFont { const uint8_t *font; int w; int h; const char *name; };
+extern const TermFont TERM_FONTS[];
 
 // ---------- key bindings ----------
 static constexpr uint8_t KEY_ESC   = 0x1B;
@@ -48,6 +57,7 @@ static constexpr uint8_t KEY_LEFT  = 0xB4;
 static constexpr uint8_t KEY_UP    = 0xB5;
 static constexpr uint8_t KEY_DOWN  = 0xB6;
 static constexpr uint8_t KEY_RIGHT = 0xB7;
+static constexpr uint32_t KEY_DBL_MS = 350;   // double-tap window for Tab/Space modifiers
 
 // ---------- app interface ----------
 struct App {
@@ -245,7 +255,7 @@ static void terminal_render()
 //   SETTINGS APP with WiFi setup state machine
 // ============================================================================
 
-enum SettState { SS_MAIN, SS_WIFI, SS_SENSORS, SS_TZ, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN };
+enum SettState { SS_MAIN, SS_WIFI, SS_SENSORS, SS_TZ, SS_FONT, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN };
 
 // --- time zone catalogue ---
 struct TzEntry { const char *name; int offset_s; };
@@ -286,6 +296,10 @@ static void tz_save()
   prefs.putUChar("tz", (uint8_t)tz_sel);
   prefs.end();
 }
+
+// term_apply_font / term_font_load / term_font_save are defined lower down,
+// after the TERM_FONTS array declaration and ssh_pty_resize_current().
+static void term_font_load();
 static SettState ss = SS_MAIN;
 
 // sensor cache
@@ -328,9 +342,9 @@ static void shtc3_read()
 static void settings_enter() { ss = SS_MAIN; sett_last_sensor_ms = 0; }
 
 // --- Settings top-level menu (SS_MAIN) ---
-static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "Sensors", "Time zone", "About" };
-static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF2C9,    0xF017,      0xF05A };
-static constexpr int SS_MAIN_N = 4;
+static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "Sensors", "Time zone", "Font",  "About" };
+static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF2C9,    0xF017,      0xF031,  0xF05A };
+static constexpr int SS_MAIN_N = 5;
 static int main_sel = 0;
 
 // Draw a menu row: optional icon + label; invert-selected background.
@@ -395,6 +409,37 @@ static void ss_render_tz()
     snprintf(line, sizeof(line), "%s %s",
              (i == tz_sel && sel) ? "" : " ", TZ_ENTRIES[i].name);
     u8g2->drawStr(LEFT_PAD + 4, y, line);
+    if (sel) u8g2->setDrawColor(1);
+    y += row_h;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] pick  [Enter] apply  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- Font picker (SS_FONT) ---
+static void ss_render_font()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "SSH font");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int y = 78;
+  int row_h = 22;
+  for (int i = 0; i < TERM_FONT_N; i++) {
+    bool sel = (i == term_font_sel);
+    if (sel) {
+      u8g2->setDrawColor(1);
+      u8g2->drawBox(0, y - 14, SCREEN_W, row_h);
+      u8g2->setDrawColor(0);
+    }
+    u8g2->setFont(TERM_FONTS[i].font);
+    // Small preview: font's own name in itself.
+    char preview[24];
+    snprintf(preview, sizeof(preview), " %s", TERM_FONTS[i].name);
+    u8g2->drawStr(LEFT_PAD + 4, y, preview);
     if (sel) u8g2->setDrawColor(1);
     y += row_h;
   }
@@ -689,7 +734,8 @@ static bool settings_key(uint8_t k)
           case 0: wifi_sel = 0; ss = SS_WIFI;    return true;
           case 1:               ss = SS_SENSORS; return true;
           case 2:               ss = SS_TZ;      return true;
-          case 3:               ss = SS_MAIN;    return true; // "About" placeholder
+          case 3:               ss = SS_FONT;    return true;
+          case 4:               ss = SS_MAIN;    return true; // "About" placeholder
         }
       }
       return false;                              // Esc → launcher
@@ -700,6 +746,12 @@ static bool settings_key(uint8_t k)
       if (k == KEY_UP   && tz_sel > 0)        tz_sel--;
       if (k == KEY_DOWN && tz_sel < TZ_N - 1) tz_sel++;
       if (k == KEY_ENTER) { tz_apply(tz_sel); tz_save(); ss = SS_MAIN; }
+      if (k == KEY_ESC)   { ss = SS_MAIN; }
+      return true;
+    case SS_FONT:
+      if (k == KEY_UP   && term_font_sel > 0)               term_font_sel--;
+      if (k == KEY_DOWN && term_font_sel < TERM_FONT_N - 1) term_font_sel++;
+      if (k == KEY_ENTER) { term_apply_font(term_font_sel); term_font_save(); ss = SS_MAIN; }
       if (k == KEY_ESC)   { ss = SS_MAIN; }
       return true;
     case SS_WIFI:
@@ -782,6 +834,7 @@ static void settings_render()
     case SS_MAIN:    ss_render_main();    break;
     case SS_SENSORS: ss_render_sensors(); break;
     case SS_TZ:      ss_render_tz();      break;
+    case SS_FONT:    ss_render_font();    break;
     case SS_WIFI:    ss_render_wifi();    break;
     case SS_SCAN:    ss_render_scanning();break;
     case SS_PICK:    ss_render_pick();    break;
@@ -885,30 +938,69 @@ static inline bool cp_is_nerd(uint32_t cp)
 }
 
 // ---------- 2D VT100-lite terminal ----------
-static constexpr int TERM_COLS = 55;
-static constexpr int TERM_ROWS = 18;
-static uint32_t term_grid[TERM_ROWS][TERM_COLS];
+static constexpr int TERM_COLS_MAX = 65;   // 400/6 rounded
+// The grid can be taller than the panel (headroom for a future scrollback), but
+// we advertise the real visible height to the remote so its UI lays out to what
+// the panel actually shows — no empty band, no frame taller than the screen.
+static constexpr int TERM_ROWS_MAX = 48;
+static int TERM_COLS = 55;
+static int TERM_ROWS = 18;                  // logical rows == grid height == PTY rows
+static int SSH_VIS_ROWS = 18;              // rows physically shown on the panel
+static int term_view_top = 0;              // top logical row currently on screen (window)
+static int TERM_CELL_W = 7;
+static int TERM_CELL_H = 15;
+static const uint8_t *TERM_FONT = u8g2_font_profont15_tf;
+static uint32_t term_grid_main[TERM_ROWS_MAX][TERM_COLS_MAX];
+static uint32_t term_grid_alt [TERM_ROWS_MAX][TERM_COLS_MAX];
+static bool     term_use_alt = false;
+
+extern const uint8_t u8g2_font_6x12_tf[];
+extern const uint8_t u8g2_font_7x14_tf[];
+extern const uint8_t u8g2_font_profont15_tf[];
+extern const uint8_t u8g2_font_9x15_tf[];
+extern const uint8_t u8g2_font_10x20_tf[];
+const TermFont TERM_FONTS[] = {
+  { u8g2_font_6x12_tf,      6, 12, "6x12   small" },
+  { u8g2_font_7x14_tf,      7, 14, "7x14   compact" },
+  { u8g2_font_profont15_tf, 7, 15, "profont15 (default)" },
+  { u8g2_font_9x15_tf,      9, 15, "9x15   wide" },
+  { u8g2_font_10x20_tf,    10, 20, "10x20  big" },
+};
+const int TERM_FONT_N = sizeof(TERM_FONTS) / sizeof(TERM_FONTS[0]);
+int term_font_sel = 2;
+
+static void term_apply_font(int idx);   // forward
+static void ssh_pty_resize_current();   // forward, defined near ssh task
 static int  term_row = 0, term_col = 0;
 static int  term_save_row = 0, term_save_col = 0;
+static int  term_saved_main_row = 0, term_saved_main_col = 0;    // stashed when entering alt
 static bool term_cursor_visible = true;
+
+#define term_grid (term_use_alt ? term_grid_alt : term_grid_main)
 static String sh_input;                     // unused, kept for legacy call sites
 
 // Parser state
-enum TermSt { TS_NORM, TS_ESC, TS_CSI, TS_OSC };
+enum TermSt { TS_NORM, TS_ESC, TS_CSI, TS_OSC, TS_SCS };
 static TermSt   ts = TS_NORM;
 static int      csi_p[8];
 static int      csi_pn = 0;
-static bool     csi_question = false;
+static bool     csi_question = false;    // '?' private prefix (DEC private modes)
+static bool     csi_priv = false;        // '>' or '=' private prefix (queries)
 static uint32_t utf8_acc = 0;
 static int      utf8_left = 0;
 
 static void term_clear()
 {
   for (int r = 0; r < TERM_ROWS; r++)
-    for (int c = 0; c < TERM_COLS; c++)
-      term_grid[r][c] = 0;
+    for (int c = 0; c < TERM_COLS; c++) {
+      term_grid_main[r][c] = 0;
+      term_grid_alt[r][c]  = 0;
+    }
+  term_use_alt = false;
   term_row = term_col = 0;
   term_save_row = term_save_col = 0;
+  term_saved_main_row = term_saved_main_col = 0;
+  term_view_top = 0;
   term_cursor_visible = true;
   ts = TS_NORM; csi_pn = 0; csi_question = false;
   utf8_left = 0; utf8_acc = 0;
@@ -952,6 +1044,31 @@ static void term_csi_dispatch(unsigned char final_)
     case 'C': term_col = min(TERM_COLS - 1, term_col + n); break;
     case 'D': term_col = max(0, term_col - n); break;
     case 'G': term_col = min(TERM_COLS - 1, max(0, P(0, 1) - 1)); break;
+    case 'd': term_row = min(TERM_ROWS - 1, max(0, P(0, 1) - 1)); break;   // VPA
+    case 'E': term_col = 0; term_row = min(TERM_ROWS - 1, term_row + n); break;
+    case 'F': term_col = 0; term_row = max(0, term_row - n); break;
+    case 'X': {                                  // erase N chars in place
+      int cnt = P(0, 1);
+      for (int c = term_col; c < term_col + cnt && c < TERM_COLS; c++) term_grid[term_row][c] = 0;
+      break;
+    }
+    case 'S': term_scroll_up(n); break;                                    // scroll up
+    case 'L': {                                  // insert N blank lines at cursor
+      int cnt = P(0, 1);
+      for (int r = TERM_ROWS - 1; r >= term_row + cnt; r--)
+        for (int c = 0; c < TERM_COLS; c++) term_grid[r][c] = term_grid[r - cnt][c];
+      for (int r = term_row; r < term_row + cnt && r < TERM_ROWS; r++)
+        for (int c = 0; c < TERM_COLS; c++) term_grid[r][c] = 0;
+      break;
+    }
+    case 'M': {                                  // delete N lines at cursor
+      int cnt = P(0, 1);
+      for (int r = term_row; r < TERM_ROWS - cnt; r++)
+        for (int c = 0; c < TERM_COLS; c++) term_grid[r][c] = term_grid[r + cnt][c];
+      for (int r = TERM_ROWS - cnt; r < TERM_ROWS; r++)
+        for (int c = 0; c < TERM_COLS; c++) term_grid[r][c] = 0;
+      break;
+    }
     case 'H': case 'f': {
       int r = max(1, P(0, 1)); int c = max(1, P(1, 1));
       term_row = min(TERM_ROWS - 1, r - 1);
@@ -993,16 +1110,51 @@ static void term_csi_dispatch(unsigned char final_)
       for (int c = term_col; c < term_col + cnt && c < TERM_COLS; c++) term_grid[term_row][c] = 0;
       break;
     }
-    case 's': term_save_row = term_row; term_save_col = term_col; break;
-    case 'u': term_row = term_save_row; term_col = term_save_col; break;
+    // Save/restore cursor only for the plain (unprefixed) forms. \e[?u and \e[>u
+    // are keyboard-protocol queries, NOT DECRC — treating them as restore would
+    // teleport the cursor (e.g. to a stale saved 0,0) and smear every redraw.
+    case 's': if (!csi_question && !csi_priv) { term_save_row = term_row; term_save_col = term_col; } break;
+    case 'u': if (!csi_question && !csi_priv) { term_row = term_save_row; term_col = term_save_col; } break;
+    case 'q': break;                             // cursor-style / keyboard query (e.g. \e[>0q) — ignore
     case 'h':
-      if (csi_question && P(0, 0) == 25) term_cursor_visible = true;
+      if (csi_question) {
+        int mode = P(0, 0);
+        if (mode == 25) term_cursor_visible = true;
+        if (mode == 47 || mode == 1047 || mode == 1049) {
+          if (!term_use_alt) {
+            if (mode == 1049) { term_saved_main_row = term_row; term_saved_main_col = term_col; }
+            term_use_alt = true;
+            for (int r = 0; r < TERM_ROWS; r++)
+              for (int c = 0; c < TERM_COLS; c++) term_grid_alt[r][c] = 0;
+            term_row = term_col = 0;
+          }
+        }
+      }
       break;
     case 'l':
-      if (csi_question && P(0, 0) == 25) term_cursor_visible = false;
+      if (csi_question) {
+        int mode = P(0, 0);
+        if (mode == 25) term_cursor_visible = false;
+        if (mode == 47 || mode == 1047 || mode == 1049) {
+          if (term_use_alt) {
+            term_use_alt = false;
+            if (mode == 1049) { term_row = term_saved_main_row; term_col = term_saved_main_col; }
+          }
+        }
+      }
       break;
-    // ignore SGR (m), cursor shape (q), scroll region (r), device queries, etc.
-    default: break;
+    case 'm': break;                             // SGR (colours/attrs) — ignore on B/W
+    case 'r': break;                             // scroll region — ignore (we scroll full)
+    case 'c': break;                             // device attributes query — ignore
+    case 't': break;                             // window operations — ignore
+    case 'n': break;                             // status report — ignore
+    case '>': case '=': break;                   // keypad modes — ignore
+    default:
+      // Log so we can see which CSI Claude Code / vim use that we don't handle.
+      Serial.printf("[csi] ? %c%c ", csi_question ? '?' : ' ', final_);
+      for (int i = 0; i < csi_pn; i++) Serial.printf("%d;", csi_p[i]);
+      Serial.println();
+      break;
   }
 #undef P
 }
@@ -1019,15 +1171,28 @@ static void term_feed(const char *buf, int len)
       continue;
     }
     if (ts == TS_ESC) {
-      if (c == '[') { ts = TS_CSI; csi_pn = 0; csi_p[0] = 0; csi_question = false; continue; }
+      if (c == '[') { ts = TS_CSI; csi_pn = 0; csi_p[0] = 0; csi_question = false; csi_priv = false; continue; }
       if (c == ']') { ts = TS_OSC; continue; }
+      if (c == '(' || c == ')' || c == '*' || c == '+') { ts = TS_SCS; continue; }    // SCS G0..G3 (next byte = charset id)
       if (c == 'M') { if (--term_row < 0) term_row = 0; ts = TS_NORM; continue; }      // RI
       if (c == 'D') { term_newline(); ts = TS_NORM; continue; }                        // IND
+      if (c == '7') { term_save_row = term_row; term_save_col = term_col; ts = TS_NORM; continue; }  // DECSC
+      if (c == '8') { term_row = term_save_row; term_col = term_save_col; ts = TS_NORM; continue; }  // DECRC
+      if (c == 'c') { term_clear(); ts = TS_NORM; continue; }                          // RIS
+      ts = TS_NORM;
+      continue;
+    }
+    if (ts == TS_SCS) {                          // swallow one charset-id byte
       ts = TS_NORM;
       continue;
     }
     if (ts == TS_CSI) {
-      if (c == '?' && csi_pn == 0 && csi_p[0] == 0) { csi_question = true; continue; }
+      // Private-parameter prefixes must be consumed BEFORE any digits, else the
+      // final byte spills out as literal text (e.g. \e[>0q printed "0q").
+      if (csi_pn == 0 && csi_p[0] == 0 && (c == '?' || c == '>' || c == '=')) {
+        if (c == '?') csi_question = true; else csi_priv = true;
+        continue;
+      }
       if (c >= '0' && c <= '9') {
         if (csi_pn == 0) csi_pn = 1;
         csi_p[csi_pn - 1] = csi_p[csi_pn - 1] * 10 + (c - '0');
@@ -1093,6 +1258,41 @@ static String sh_pending_send;             // guarded by sh_mtx
 
 static ssh_session cur_session = nullptr;
 static ssh_channel cur_channel = nullptr;
+
+static void ssh_pty_resize_current()
+{
+  if (cur_channel) ssh_channel_change_pty_size(cur_channel, TERM_COLS, TERM_ROWS);
+}
+
+static void term_apply_font(int idx)
+{
+  if (idx < 0 || idx >= TERM_FONT_N) idx = 2;
+  term_font_sel = idx;
+  TERM_FONT   = TERM_FONTS[idx].font;
+  TERM_CELL_W = TERM_FONTS[idx].w;
+  TERM_CELL_H = TERM_FONTS[idx].h;
+  TERM_COLS   = min(TERM_COLS_MAX, (SCREEN_W - 2 * LEFT_PAD) / TERM_CELL_W);
+  // Rows physically shown on the panel for this font — and the size we advertise
+  // to the remote PTY, so its UI fits the screen exactly.
+  SSH_VIS_ROWS = max(1, min(TERM_ROWS_MAX, (SCREEN_H - STATUS_H - 4) / TERM_CELL_H));
+  TERM_ROWS    = SSH_VIS_ROWS;
+  int max_top = max(0, TERM_ROWS - SSH_VIS_ROWS);
+  if (term_view_top > max_top) term_view_top = max_top;
+  ssh_pty_resize_current();
+}
+static void term_font_load()
+{
+  prefs.begin("settings", true);
+  int f = prefs.getUChar("font", 2);
+  prefs.end();
+  term_apply_font(f);
+}
+static void term_font_save()
+{
+  prefs.begin("settings", false);
+  prefs.putUChar("font", (uint8_t)term_font_sel);
+  prefs.end();
+}
 
 static void sha_send(const String &s)
 {
@@ -1379,42 +1579,96 @@ static uint32_t utf8_next(const String &s, int &i)
 }
 // (cp_is_nerd defined above near the term parser)
 
+// ASCII fallback for common Unicode glyphs the B/W font can't draw, so markers
+// like the ❯ selection arrow and box borders stay visible. 0 = nothing to draw.
+static char term_ascii_fallback(uint32_t cp)
+{
+  switch (cp) {
+    case 0x276F: case 0x25B6: case 0x25B8: case 0x2192: case 0x27A4: case 0x203A:
+      return '>';
+    case 0x276E: case 0x25C0: case 0x2190: case 0x2039:
+      return '<';
+    case 0x2191: return '^';
+    case 0x2193: return 'v';
+    case 0x2022: case 0x00B7: case 0x2219: case 0x25CF: case 0x25AA: case 0x25E6:
+      return '*';
+    case 0x2713: case 0x2714: return 'v';        // check marks
+    case 0x2717: case 0x2718: case 0x00D7: return 'x';
+    case 0x2026: return '.';                      // ellipsis
+    case 0x00A0: return ' ';                      // nbsp
+    // box drawing / rules
+    case 0x2500: case 0x2501: case 0x2504: case 0x2505: case 0x2508: case 0x2509:
+    case 0x2013: case 0x2014: case 0x2015: case 0x23AF:
+      return '-';
+    case 0x2502: case 0x2503: case 0x2506: case 0x2507: case 0x250A: case 0x250B:
+      return '|';
+    case 0x2588: case 0x2593: case 0x2592: case 0x2591: case 0x25A0:
+      return '#';
+  }
+  // corners & junctions (rounded + square) -> '+'
+  if ((cp >= 0x250C && cp <= 0x254B) || (cp >= 0x2550 && cp <= 0x256C) ||
+      (cp >= 0x256D && cp <= 0x2570))
+    return '+';
+  return 0;
+}
+
 static void sh_render_session()
 {
   u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
 
-  int cell_w = 7, cell_h = 15;
-  int top_y  = STATUS_H + 12;               // baseline of row 0
+  // Auto-follow: keep the newest content (cursor or last non-empty row) on screen.
+  // The logical grid (TERM_ROWS) is taller than what the panel shows (TERM_VIS_ROWS),
+  // so we slide a window over it instead of drawing every row.
+  int last_content = 0;
+  for (int r = TERM_ROWS - 1; r >= 0; r--) {
+    bool any = false;
+    for (int c = 0; c < TERM_COLS; c++) if (term_grid[r][c]) { any = true; break; }
+    if (any) { last_content = r; break; }
+  }
+  int bottom  = max(term_row, last_content);
+  int max_top = max(0, TERM_ROWS - SSH_VIS_ROWS);
+  term_view_top = bottom - SSH_VIS_ROWS + 1;
+  if (term_view_top < 0)       term_view_top = 0;
+  if (term_view_top > max_top) term_view_top = max_top;
 
-  for (int r = 0; r < TERM_ROWS; r++) {
-    int y = top_y + r * cell_h;
+  int top_y = STATUS_H + TERM_CELL_H - 2;
+
+  for (int vr = 0; vr < SSH_VIS_ROWS; vr++) {
+    int r = term_view_top + vr;
+    if (r >= TERM_ROWS) break;
+    int y = top_y + vr * TERM_CELL_H;
     int c = 0;
     while (c < TERM_COLS) {
       uint32_t cp = term_grid[r][c];
       if (cp == 0) { c++; continue; }
-      int x = LEFT_PAD + c * cell_w;
+      int x = LEFT_PAD + c * TERM_CELL_W;
       if (cp_is_nerd(cp)) {
         u8g2->setFont(u8g2_font_nerd15_tf);
         u8g2->drawGlyph(x, y, cp);
         c += 2;
       } else if (cp >= 0x20 && cp < 0x80) {
-        u8g2->setFont(u8g2_font_profont15_tf);
+        u8g2->setFont(TERM_FONT);
         char buf[2] = {(char)cp, 0};
         u8g2->drawStr(x, y, buf);
         c++;
       } else {
+        char fb = term_ascii_fallback(cp);
+        if (fb) {
+          u8g2->setFont(TERM_FONT);
+          char buf[2] = {fb, 0};
+          u8g2->drawStr(x, y, buf);
+        }
         c++;
       }
     }
   }
 
-  // Cursor — inverted block at (term_row, term_col).
-  if (term_cursor_visible && (millis() / 500) % 2) {
-    int cx = LEFT_PAD + term_col * cell_w;
-    int cy = top_y + term_row * cell_h;
-    u8g2->setDrawColor(2);                   // XOR
-    u8g2->drawBox(cx, cy - cell_h + 3, cell_w, cell_h);
-    u8g2->setDrawColor(1);
+  int cvr = term_row - term_view_top;   // cursor's row within the visible window
+  if (term_cursor_visible && cvr >= 0 && cvr < SSH_VIS_ROWS && (millis() / 500) % 2) {
+    int cx = LEFT_PAD + term_col * TERM_CELL_W;
+    int cy = top_y + cvr * TERM_CELL_H;
+    // Underscore under the cell — doesn't obscure the glyph beneath.
+    u8g2->drawHLine(cx, cy + 1, TERM_CELL_W);
   }
 
   u8g2->sendBuffer();
@@ -1501,22 +1755,56 @@ static bool sha_key(uint8_t k)
       if (k == KEY_ESC) { sha_stop(); sh = SH_LIST; return true; }
       return true;
     case SH_SESSION: {
-      if (k == KEY_ESC) { sha_stop(); sh = SH_LIST; return true; }
+      if (k == KEY_ESC) {
+        // Single Esc goes to the remote (needed inside vim/less/claude).
+        // Double-tap Esc within 400ms exits back to the SSH list.
+        static uint32_t last_esc_ms = 0;
+        uint32_t now = millis();
+        if (now - last_esc_ms < 400) {
+          last_esc_ms = 0;
+          sha_stop();
+          sh = SH_LIST;
+        } else {
+          last_esc_ms = now;
+          sha_send("\x1b");
+        }
+        return true;
+      }
       // Forward keys straight to the remote — the terminal grid renders whatever it echoes back.
       // ctrl_sticky is declared at file scope so the status bar can show a CTRL badge.
 
-      // Fn+Tab (0x8C) → arm Ctrl modifier for the next key.
-      if (k == 0x8C) { ctrl_sticky = true; return true; }
-      // Plain Tab passes through to the shell (autocomplete).
-      if (k == 0x09) { sha_send("\t"); return true; }
+      uint32_t now = millis();
 
-      // If Ctrl is armed, translate the next letter into a control code.
+      // Apply an armed Ctrl to this key first (translate letter into control code).
       if (ctrl_sticky) {
         ctrl_sticky = false;
         if      (k >= 'a' && k <= 'z') { sha_send(String((char)(k - 'a' + 1))); return true; }
         else if (k >= 'A' && k <= 'Z') { sha_send(String((char)(k - 'A' + 1))); return true; }
         else if (k == '[')             { sha_send("\x1b"); return true; }   // Ctrl-[ = Esc
         // Any other key while armed — fall through to normal handling, Ctrl consumed.
+      }
+      // Apply an armed Shift to this key.
+      if (shift_sticky) {
+        shift_sticky = false;
+        if      (k == 0x09)            { sha_send("\x1b[Z"); return true; }  // Shift+Tab (back-tab)
+        else if (k >= 'a' && k <= 'z') { sha_send(String((char)(k - 'a' + 'A'))); return true; }
+        else if (k >= 32 && k < 127)   { sha_send(String((char)k)); return true; }
+        // Non-printable while armed — Shift consumed, fall through.
+      }
+
+      // Fn+Tab (0x8C) → arm Ctrl modifier for the next key.
+      if (k == 0x8C) { ctrl_sticky = true; shift_sticky = false; return true; }
+      // Tab: double-tap arms Ctrl; a single tap is autocomplete.
+      if (k == 0x09) {
+        static uint32_t last_tab_ms = 0;
+        if (now - last_tab_ms < KEY_DBL_MS) { last_tab_ms = 0; ctrl_sticky = true; shift_sticky = false; return true; }
+        last_tab_ms = now; sha_send("\t"); return true;
+      }
+      // Space: double-tap arms Shift; a single tap is a normal space.
+      if (k == 0x20) {
+        static uint32_t last_space_ms = 0;
+        if (now - last_space_ms < KEY_DBL_MS) { last_space_ms = 0; shift_sticky = true; ctrl_sticky = false; return true; }
+        last_space_ms = now; sha_send(" "); return true;
       }
 
       if (k == KEY_UP)    { sha_send("\x1b[A"); return true; }
@@ -1601,12 +1889,13 @@ static void draw_status_bar()
     }
   }
 
-  // CTRL badge (if sticky Ctrl armed)
-  if (ctrl_sticky) {
+  // CTRL / SHIFT badges (if a sticky modifier is armed)
+  if (ctrl_sticky || shift_sticky) {
     u8g2->setFont(u8g2_font_6x10_tf);
     int bw = 28;
-    u8g2->drawFrame(SCREEN_W - 22 - bw - 4, 2, bw, STATUS_H - 4);
-    u8g2->drawStr(SCREEN_W - 22 - bw - 2, STATUS_H - 5, "CTRL");
+    int bx = SCREEN_W - 22 - bw - 4;
+    u8g2->drawFrame(bx, 2, bw, STATUS_H - 4);
+    u8g2->drawStr(bx + 2, STATUS_H - 5, ctrl_sticky ? "CTRL" : "SHFT");
   }
 
   // Battery placeholder (right)
@@ -1687,6 +1976,7 @@ void setup()
   wifi_rebuild_multi();
   tz_load();
   tz_apply(tz_sel);
+  term_font_load();
   sha_load_all();
   libssh_begin();
   Serial.printf("[boot] %d saved wifi network(s)\r\n", known_count);
@@ -1724,8 +2014,10 @@ void loop()
       // Any physical press cancels an in-flight synthesized repeat.
       repeat_key = 0;
 
-      // Double-tap (same key within 300ms, and not Esc) starts repeat.
-      if (k != KEY_ESC && k == last_tap_key && (now - last_tap_ms) < 300) {
+      // Double-tap (same key within 300ms) starts repeat — but not for Esc, nor
+      // Tab/Space, whose double-tap arms the Ctrl/Shift modifiers in the SSH app.
+      if (k != KEY_ESC && k != 0x09 && k != 0x20 &&
+          k == last_tap_key && (now - last_tap_ms) < 300) {
         repeat_key = k;
         repeat_next_ms = now + 200;      // first repeat after 200ms
       }
