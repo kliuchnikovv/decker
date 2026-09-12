@@ -6,6 +6,7 @@
 #include <Wire.h>
 #include <WiFi.h>
 #include <WiFiMulti.h>
+#include <time.h>
 #include <Preferences.h>
 #include <libssh_esp32.h>
 #include <libssh/libssh.h>
@@ -37,6 +38,7 @@ extern "C" const uint8_t u8g2_font_nerd15_tf[];
 
 static constexpr int STATUS_H = 18;
 static void draw_status_bar();
+static bool ctrl_sticky = false;      // shown in status bar
 
 // ---------- key bindings ----------
 static constexpr uint8_t KEY_ESC   = 0x1B;
@@ -243,7 +245,47 @@ static void terminal_render()
 //   SETTINGS APP with WiFi setup state machine
 // ============================================================================
 
-enum SettState { SS_MAIN, SS_WIFI, SS_SENSORS, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN };
+enum SettState { SS_MAIN, SS_WIFI, SS_SENSORS, SS_TZ, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN };
+
+// --- time zone catalogue ---
+struct TzEntry { const char *name; int offset_s; };
+static const TzEntry TZ_ENTRIES[] = {
+  { "UTC",              0 },
+  { "UTC+1  CET",       1 * 3600 },
+  { "UTC+2  EET",       2 * 3600 },
+  { "UTC+3  MSK",       3 * 3600 },
+  { "UTC+4  Baku",      4 * 3600 },
+  { "UTC+5  Ekaterinb", 5 * 3600 },
+  { "UTC+7  Novosib",   7 * 3600 },
+  { "UTC+8  Beijing",   8 * 3600 },
+  { "UTC+9  Tokyo",     9 * 3600 },
+  { "UTC-3  Buenos",   -3 * 3600 },
+  { "UTC-5  EST",      -5 * 3600 },
+  { "UTC-6  CST",      -6 * 3600 },
+  { "UTC-7  MST",      -7 * 3600 },
+  { "UTC-8  PST",      -8 * 3600 },
+};
+static constexpr int TZ_N = sizeof(TZ_ENTRIES) / sizeof(TZ_ENTRIES[0]);
+static int tz_sel = 3;   // default = MSK
+
+static void tz_apply(int idx)
+{
+  if (idx < 0 || idx >= TZ_N) idx = 0;
+  configTime(TZ_ENTRIES[idx].offset_s, 0, "pool.ntp.org", "time.google.com");
+}
+static void tz_load()
+{
+  prefs.begin("settings", true);
+  tz_sel = prefs.getUChar("tz", 3);
+  prefs.end();
+  if (tz_sel < 0 || tz_sel >= TZ_N) tz_sel = 3;
+}
+static void tz_save()
+{
+  prefs.begin("settings", false);
+  prefs.putUChar("tz", (uint8_t)tz_sel);
+  prefs.end();
+}
 static SettState ss = SS_MAIN;
 
 // sensor cache
@@ -286,9 +328,9 @@ static void shtc3_read()
 static void settings_enter() { ss = SS_MAIN; sett_last_sensor_ms = 0; }
 
 // --- Settings top-level menu (SS_MAIN) ---
-static const char *SS_MAIN_ITEMS[]   = { "WiFi",   "Sensors", "About" };
-static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,  0xF2C9,    0xF05A };
-static constexpr int SS_MAIN_N = 3;
+static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "Sensors", "Time zone", "About" };
+static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF2C9,    0xF017,      0xF05A };
+static constexpr int SS_MAIN_N = 4;
 static int main_sel = 0;
 
 // Draw a menu row: optional icon + label; invert-selected background.
@@ -322,6 +364,42 @@ static void ss_render_main()
   }
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- Time zone list (SS_TZ) ---
+static int tz_top = 0;
+
+static void ss_render_tz()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Time zone");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int y = 76;
+  int row_h = 18;
+  int max_vis = (SCREEN_H - 20 - y) / row_h;
+  if (tz_sel < tz_top) tz_top = tz_sel;
+  if (tz_sel >= tz_top + max_vis) tz_top = tz_sel - max_vis + 1;
+
+  for (int i = tz_top; i < tz_top + max_vis && i < TZ_N; i++) {
+    bool sel = (i == tz_sel);
+    if (sel) {
+      u8g2->setDrawColor(1);
+      u8g2->drawBox(0, y - 12, SCREEN_W, row_h);
+      u8g2->setDrawColor(0);
+    }
+    char line[48];
+    snprintf(line, sizeof(line), "%s %s",
+             (i == tz_sel && sel) ? "" : " ", TZ_ENTRIES[i].name);
+    u8g2->drawStr(LEFT_PAD + 4, y, line);
+    if (sel) u8g2->setDrawColor(1);
+    y += row_h;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] pick  [Enter] apply  [Esc] back");
   u8g2->sendBuffer();
 }
 
@@ -610,12 +688,19 @@ static bool settings_key(uint8_t k)
         switch (main_sel) {
           case 0: wifi_sel = 0; ss = SS_WIFI;    return true;
           case 1:               ss = SS_SENSORS; return true;
-          case 2:               ss = SS_MAIN;    return true; // "About" placeholder
+          case 2:               ss = SS_TZ;      return true;
+          case 3:               ss = SS_MAIN;    return true; // "About" placeholder
         }
       }
       return false;                              // Esc → launcher
     case SS_SENSORS:
       if (k == KEY_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_TZ:
+      if (k == KEY_UP   && tz_sel > 0)        tz_sel--;
+      if (k == KEY_DOWN && tz_sel < TZ_N - 1) tz_sel++;
+      if (k == KEY_ENTER) { tz_apply(tz_sel); tz_save(); ss = SS_MAIN; }
+      if (k == KEY_ESC)   { ss = SS_MAIN; }
       return true;
     case SS_WIFI:
       if (k == KEY_UP)   { wifi_sel = (wifi_sel - 1 + SS_WIFI_N) % SS_WIFI_N; }
@@ -696,6 +781,7 @@ static void settings_render()
   switch (ss) {
     case SS_MAIN:    ss_render_main();    break;
     case SS_SENSORS: ss_render_sensors(); break;
+    case SS_TZ:      ss_render_tz();      break;
     case SS_WIFI:    ss_render_wifi();    break;
     case SS_SCAN:    ss_render_scanning();break;
     case SS_PICK:    ss_render_pick();    break;
@@ -793,82 +879,209 @@ static int sh_form_editing = -1;    // index into sha_conns being edited; -1 = n
 // session
 static String sh_error_line;
 
-// output buffer for terminal-like session (reuses same wrap logic)
-static constexpr int SH_MAX_COLS = (SCREEN_W - 2 * LEFT_PAD) / COL_W;
-static constexpr int SH_HISTORY  = 300;
-static String    sh_hist[SH_HISTORY];
-static int       sh_count = 0;
-static int       sh_scroll = 0;
-static String    sh_line_partial;         // current line being built
-static String    sh_input;                // user typing
-
-static void sh_push_partial()
+static inline bool cp_is_nerd(uint32_t cp)
 {
-  sh_hist[sh_count % SH_HISTORY] = sh_line_partial;
-  sh_count++;
-  sh_line_partial = "";
+  return (cp >= 0xE0A0 && cp <= 0xE0BE) || (cp >= 0xF000 && cp <= 0xF2EB);
 }
-// tiny stateful ANSI stripper — good enough to render zsh output as plain text
-enum FeedSt { FS_NORM, FS_ESC, FS_CSI, FS_OSC, FS_UTF8 };
-static FeedSt fs = FS_NORM;
-static int fs_utf8_left = 0;
 
-static void sh_feed(const char *buf, int len)
+// ---------- 2D VT100-lite terminal ----------
+static constexpr int TERM_COLS = 55;
+static constexpr int TERM_ROWS = 18;
+static uint32_t term_grid[TERM_ROWS][TERM_COLS];
+static int  term_row = 0, term_col = 0;
+static int  term_save_row = 0, term_save_col = 0;
+static bool term_cursor_visible = true;
+static String sh_input;                     // unused, kept for legacy call sites
+
+// Parser state
+enum TermSt { TS_NORM, TS_ESC, TS_CSI, TS_OSC };
+static TermSt   ts = TS_NORM;
+static int      csi_p[8];
+static int      csi_pn = 0;
+static bool     csi_question = false;
+static uint32_t utf8_acc = 0;
+static int      utf8_left = 0;
+
+static void term_clear()
+{
+  for (int r = 0; r < TERM_ROWS; r++)
+    for (int c = 0; c < TERM_COLS; c++)
+      term_grid[r][c] = 0;
+  term_row = term_col = 0;
+  term_save_row = term_save_col = 0;
+  term_cursor_visible = true;
+  ts = TS_NORM; csi_pn = 0; csi_question = false;
+  utf8_left = 0; utf8_acc = 0;
+}
+
+static void term_scroll_up(int n)
+{
+  if (n <= 0) return;
+  if (n > TERM_ROWS) n = TERM_ROWS;
+  for (int r = 0; r < TERM_ROWS - n; r++)
+    for (int c = 0; c < TERM_COLS; c++)
+      term_grid[r][c] = term_grid[r + n][c];
+  for (int r = TERM_ROWS - n; r < TERM_ROWS; r++)
+    for (int c = 0; c < TERM_COLS; c++)
+      term_grid[r][c] = 0;
+}
+
+static void term_newline()
+{
+  term_col = 0;
+  term_row++;
+  if (term_row >= TERM_ROWS) { term_scroll_up(1); term_row = TERM_ROWS - 1; }
+}
+
+static void term_put_glyph(uint32_t cp)
+{
+  bool wide = cp_is_nerd(cp);
+  if (term_col >= TERM_COLS) { term_newline(); }
+  if (wide && term_col >= TERM_COLS - 1) { term_newline(); }
+  term_grid[term_row][term_col] = cp;
+  term_col += wide ? 2 : 1;
+}
+
+static void term_csi_dispatch(unsigned char final_)
+{
+#define P(i, dflt) (csi_pn > (i) ? csi_p[i] : (dflt))
+  int n = P(0, 1);
+  switch (final_) {
+    case 'A': term_row = max(0, term_row - n); break;
+    case 'B': term_row = min(TERM_ROWS - 1, term_row + n); break;
+    case 'C': term_col = min(TERM_COLS - 1, term_col + n); break;
+    case 'D': term_col = max(0, term_col - n); break;
+    case 'G': term_col = min(TERM_COLS - 1, max(0, P(0, 1) - 1)); break;
+    case 'H': case 'f': {
+      int r = max(1, P(0, 1)); int c = max(1, P(1, 1));
+      term_row = min(TERM_ROWS - 1, r - 1);
+      term_col = min(TERM_COLS - 1, c - 1);
+      break;
+    }
+    case 'J': {                                  // erase display
+      int mode = P(0, 0);
+      if (mode == 2 || mode == 3) {
+        for (int r = 0; r < TERM_ROWS; r++)
+          for (int c = 0; c < TERM_COLS; c++) term_grid[r][c] = 0;
+      } else if (mode == 0) {                    // cursor→end
+        for (int c = term_col; c < TERM_COLS; c++) term_grid[term_row][c] = 0;
+        for (int r = term_row + 1; r < TERM_ROWS; r++)
+          for (int c = 0; c < TERM_COLS; c++) term_grid[r][c] = 0;
+      } else if (mode == 1) {                    // begin→cursor
+        for (int r = 0; r < term_row; r++)
+          for (int c = 0; c < TERM_COLS; c++) term_grid[r][c] = 0;
+        for (int c = 0; c <= term_col; c++) term_grid[term_row][c] = 0;
+      }
+      break;
+    }
+    case 'K': {                                  // erase line
+      int mode = P(0, 0);
+      if (mode == 0) { for (int c = term_col; c < TERM_COLS; c++) term_grid[term_row][c] = 0; }
+      else if (mode == 1) { for (int c = 0; c <= term_col; c++) term_grid[term_row][c] = 0; }
+      else if (mode == 2) { for (int c = 0; c < TERM_COLS; c++) term_grid[term_row][c] = 0; }
+      break;
+    }
+    case 'P': {                                  // delete N chars
+      int cnt = P(0, 1);
+      for (int c = term_col; c < TERM_COLS - cnt; c++) term_grid[term_row][c] = term_grid[term_row][c + cnt];
+      for (int c = TERM_COLS - cnt; c < TERM_COLS; c++) term_grid[term_row][c] = 0;
+      break;
+    }
+    case '@': {                                  // insert N blank chars
+      int cnt = P(0, 1);
+      for (int c = TERM_COLS - 1; c >= term_col + cnt; c--) term_grid[term_row][c] = term_grid[term_row][c - cnt];
+      for (int c = term_col; c < term_col + cnt && c < TERM_COLS; c++) term_grid[term_row][c] = 0;
+      break;
+    }
+    case 's': term_save_row = term_row; term_save_col = term_col; break;
+    case 'u': term_row = term_save_row; term_col = term_save_col; break;
+    case 'h':
+      if (csi_question && P(0, 0) == 25) term_cursor_visible = true;
+      break;
+    case 'l':
+      if (csi_question && P(0, 0) == 25) term_cursor_visible = false;
+      break;
+    // ignore SGR (m), cursor shape (q), scroll region (r), device queries, etc.
+    default: break;
+  }
+#undef P
+}
+
+static void term_feed(const char *buf, int len)
 {
   for (int i = 0; i < len; i++) {
     unsigned char c = (unsigned char)buf[i];
 
-    if (fs == FS_UTF8) {
-      // swallow continuation bytes of a multibyte codepoint (nerd icons etc.)
-      if ((c & 0xC0) == 0x80) { fs_utf8_left--; if (fs_utf8_left <= 0) fs = FS_NORM; continue; }
-      fs = FS_NORM;
-      // fall through with c as start of a new sequence
-    }
-    if (fs == FS_ESC) {
-      if (c == '[') { fs = FS_CSI; continue; }
-      if (c == ']') { fs = FS_OSC; continue; }
-      // single-byte esc (like ESC =, ESC >) — swallow one and back to normal
-      fs = FS_NORM;
+    // OSC swallows until BEL or ESC-backslash.
+    if (ts == TS_OSC) {
+      if (c == 0x07) { ts = TS_NORM; }
+      else if (c == 0x1B) { ts = TS_ESC; }
       continue;
     }
-    if (fs == FS_CSI) {
-      // CSI ends on a final byte 0x40..0x7E; params/intermediates are 0x20..0x3F
-      if (c >= 0x40 && c <= 0x7E) fs = FS_NORM;
+    if (ts == TS_ESC) {
+      if (c == '[') { ts = TS_CSI; csi_pn = 0; csi_p[0] = 0; csi_question = false; continue; }
+      if (c == ']') { ts = TS_OSC; continue; }
+      if (c == 'M') { if (--term_row < 0) term_row = 0; ts = TS_NORM; continue; }      // RI
+      if (c == 'D') { term_newline(); ts = TS_NORM; continue; }                        // IND
+      ts = TS_NORM;
       continue;
     }
-    if (fs == FS_OSC) {
-      // OSC ends on BEL (0x07) or ESC \ (0x9C / 0x1B 0x5C) — we accept BEL / ESC
-      if (c == 0x07) { fs = FS_NORM; continue; }
-      if (c == 0x1B) { fs = FS_ESC;  continue; }
+    if (ts == TS_CSI) {
+      if (c == '?' && csi_pn == 0 && csi_p[0] == 0) { csi_question = true; continue; }
+      if (c >= '0' && c <= '9') {
+        if (csi_pn == 0) csi_pn = 1;
+        csi_p[csi_pn - 1] = csi_p[csi_pn - 1] * 10 + (c - '0');
+        continue;
+      }
+      if (c == ';') {
+        if (csi_pn == 0) csi_pn = 1;
+        if (csi_pn < 8) { csi_pn++; csi_p[csi_pn - 1] = 0; }
+        continue;
+      }
+      if (c >= 0x20 && c <= 0x2F) continue;    // intermediates — ignore
+      if (c >= 0x40 && c <= 0x7E) { term_csi_dispatch(c); ts = TS_NORM; continue; }
+      ts = TS_NORM;
       continue;
     }
 
-    // FS_NORM
-    if (c == 0x1B) { fs = FS_ESC; continue; }
-    if (c == '\r') { continue; }                               // ignore CR (rely on LF)
-    if (c == '\n') { sh_push_partial(); continue; }
-    if (c == '\b') { if (sh_line_partial.length() > 0) sh_line_partial.remove(sh_line_partial.length() - 1); continue; }
-    if (c == '\t') {
-      int need = 8 - (sh_line_partial.length() % 8);
-      for (int t = 0; t < need; t++) sh_line_partial += ' ';
-      if ((int)sh_line_partial.length() >= SH_MAX_COLS) sh_push_partial();
+    // TS_NORM
+
+    // UTF-8 assembly
+    if (utf8_left > 0) {
+      if ((c & 0xC0) == 0x80) {
+        utf8_acc = (utf8_acc << 6) | (c & 0x3F);
+        if (--utf8_left == 0) term_put_glyph(utf8_acc);
+        continue;
+      }
+      utf8_left = 0;
+      // fall through as start byte
+    }
+    if (c >= 0xC0) {
+      if      ((c & 0xE0) == 0xC0) { utf8_acc = c & 0x1F; utf8_left = 1; }
+      else if ((c & 0xF0) == 0xE0) { utf8_acc = c & 0x0F; utf8_left = 2; }
+      else if ((c & 0xF8) == 0xF0) { utf8_acc = c & 0x07; utf8_left = 3; }
       continue;
     }
-    if (c < 0x20) continue;                                    // drop other control chars
-    if (c >= 0x80) {
-      // start of UTF-8 multibyte — decide how many continuations to swallow
-      if ((c & 0xE0) == 0xC0) fs_utf8_left = 1;
-      else if ((c & 0xF0) == 0xE0) fs_utf8_left = 2;
-      else if ((c & 0xF8) == 0xF0) fs_utf8_left = 3;
-      else fs_utf8_left = 0;
-      if (fs_utf8_left > 0) fs = FS_UTF8;
-      continue;                                                // whole codepoint dropped
+
+    if (c == 0x1B) { ts = TS_ESC; continue; }
+    if (c == '\r') { term_col = 0; continue; }
+    if (c == '\n') { term_newline(); continue; }
+    if (c == '\b') { if (term_col > 0) term_col--; continue; }
+    if (c == 0x07) continue;                                   // bell
+    if (c == '\t') {
+      int next = ((term_col / 8) + 1) * 8;
+      if (next >= TERM_COLS) next = TERM_COLS - 1;
+      term_col = next;
+      continue;
     }
-    sh_line_partial += (char)c;
-    if ((int)sh_line_partial.length() >= SH_MAX_COLS) sh_push_partial();
+    if (c < 0x20) continue;
+
+    term_put_glyph(c);
   }
-  sh_scroll = 0;
 }
+
+// Legacy shim so the SSH task and enter/exit points don't need renaming.
+static inline void sh_feed(const char *buf, int len) { term_feed(buf, len); }
 
 // --- FreeRTOS SSH task ---
 static TaskHandle_t sh_task = nullptr;
@@ -922,7 +1135,7 @@ static void sha_task_fn(void *arg)
   cur_channel = ch;
 
   if (ssh_channel_open_session(ch) != SSH_OK ||
-      ssh_channel_request_pty_size(ch, "xterm-256color", SH_MAX_COLS, 18) != SSH_OK) {
+      ssh_channel_request_pty_size(ch, "xterm-256color", TERM_COLS, TERM_ROWS) != SSH_OK) {
     sh_error_line = String("session/pty: ") + ssh_get_error(s);
     ssh_channel_free(ch); cur_channel = nullptr;
     ssh_disconnect(s); ssh_free(s); cur_session = nullptr;
@@ -931,6 +1144,7 @@ static void sha_task_fn(void *arg)
   // Tell the mac we're the deck — the user's ~/.zshrc branches on this.
   // macOS sshd_config accepts LC_* by default (AcceptEnv LANG LC_*).
   ssh_channel_request_env(ch, "LC_DECK", "1");
+  ssh_channel_request_env(ch, "LC_DECK_NERD", "1");
 
   if (ssh_channel_request_shell(ch) != SSH_OK) {
     sh_error_line = String("shell: ") + ssh_get_error(s);
@@ -940,7 +1154,7 @@ static void sha_task_fn(void *arg)
   }
 
   sh = SH_SESSION;
-  sh_count = 0; sh_line_partial = ""; sh_scroll = 0; sh_input = "";
+  term_clear();
   sh_feed("[connected]\n", 12);
   Serial.println("[ssh] shell started, entering IO loop");
   // Shell replaced by request_exec above — no post-connect nudge needed.
@@ -1133,7 +1347,7 @@ static void sh_render_error()
   String err = sh_error_line;
   int y = 92;
   while (err.length() > 0 && y < SCREEN_H - 30) {
-    String chunk = err.substring(0, min((int)err.length(), SH_MAX_COLS));
+    String chunk = err.substring(0, min((int)err.length(), TERM_COLS));
     u8g2->drawStr(LEFT_PAD, y, chunk.c_str());
     err.remove(0, chunk.length());
     y += ROW_H + 2;
@@ -1143,51 +1357,66 @@ static void sh_render_error()
   u8g2->sendBuffer();
 }
 
+// Decode next UTF-8 codepoint from s starting at index i (updated in place).
+static uint32_t utf8_next(const String &s, int &i)
+{
+  if (i >= (int)s.length()) return 0;
+  unsigned char c = (unsigned char)s[i];
+  if (c < 0x80) { i++; return c; }
+  int extra; uint32_t cp;
+  if      ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; }
+  else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; }
+  else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; }
+  else { i++; return 0xFFFD; }
+  i++;
+  while (extra-- > 0 && i < (int)s.length()) {
+    unsigned char b = (unsigned char)s[i];
+    if ((b & 0xC0) != 0x80) return 0xFFFD;
+    cp = (cp << 6) | (b & 0x3F);
+    i++;
+  }
+  return cp;
+}
+// (cp_is_nerd defined above near the term parser)
+
 static void sh_render_session()
 {
   u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_profont15_tf);
 
-  int top_y = STATUS_H + 12;              // first line baseline, below status bar
-  int bottom_y = SCREEN_H - 4;            // last line baseline
-  int line_h = 15;
-  int rows = (bottom_y - top_y) / line_h + 1;
+  int cell_w = 7, cell_h = 15;
+  int top_y  = STATUS_H + 12;               // baseline of row 0
 
-  // total "renderable" lines = history + one live partial (if any)
-  int live = sh_line_partial.length() > 0 ? 1 : 0;
-  int total = sh_count + live;
-
-  int bottom_idx = total - 1 - sh_scroll;
-  int top_idx = bottom_idx - rows + 1;
-  if (top_idx < 0) top_idx = 0;
-
-  int y = top_y;
-  for (int ln = top_idx; ln <= bottom_idx; ln++) {
-    if (ln >= 0 && ln < sh_count) {
-      u8g2->drawStr(LEFT_PAD, y, sh_hist[ln % SH_HISTORY].c_str());
-    } else if (ln == sh_count && live) {
-      u8g2->drawStr(LEFT_PAD, y, sh_line_partial.c_str());
-      // blinking cursor right after the partial line
-      if ((millis() / 500) % 2) {
-        int cx = LEFT_PAD + (int)sh_line_partial.length() * COL_W;
-        u8g2->drawStr(cx, y, "_");
+  for (int r = 0; r < TERM_ROWS; r++) {
+    int y = top_y + r * cell_h;
+    int c = 0;
+    while (c < TERM_COLS) {
+      uint32_t cp = term_grid[r][c];
+      if (cp == 0) { c++; continue; }
+      int x = LEFT_PAD + c * cell_w;
+      if (cp_is_nerd(cp)) {
+        u8g2->setFont(u8g2_font_nerd15_tf);
+        u8g2->drawGlyph(x, y, cp);
+        c += 2;
+      } else if (cp >= 0x20 && cp < 0x80) {
+        u8g2->setFont(u8g2_font_profont15_tf);
+        char buf[2] = {(char)cp, 0};
+        u8g2->drawStr(x, y, buf);
+        c++;
+      } else {
+        c++;
       }
     }
-    y += line_h;
   }
 
-  // scroll indicator — right side, just below status bar
-  if (sh_scroll > 0) {
-    char ind[16];
-    snprintf(ind, sizeof(ind), "[-%d]", sh_scroll);
-    int w = u8g2->getStrWidth(ind);
-    int by = STATUS_H + 2;
-    u8g2->setDrawColor(0);
-    u8g2->drawBox(SCREEN_W - w - 4, by, w + 4, line_h);
+  // Cursor — inverted block at (term_row, term_col).
+  if (term_cursor_visible && (millis() / 500) % 2) {
+    int cx = LEFT_PAD + term_col * cell_w;
+    int cy = top_y + term_row * cell_h;
+    u8g2->setDrawColor(2);                   // XOR
+    u8g2->drawBox(cx, cy - cell_h + 3, cell_w, cell_h);
     u8g2->setDrawColor(1);
-    u8g2->drawFrame(SCREEN_W - w - 4, by, w + 4, line_h);
-    u8g2->drawStr(SCREEN_W - w - 2, by + line_h - 3, ind);
   }
+
   u8g2->sendBuffer();
 }
 
@@ -1273,23 +1502,31 @@ static bool sha_key(uint8_t k)
       return true;
     case SH_SESSION: {
       if (k == KEY_ESC) { sha_stop(); sh = SH_LIST; return true; }
-      if (k == KEY_UP) {
-        int live = sh_line_partial.length() > 0 ? 1 : 0;
-        int total = sh_count + live;
-        // Same formula as sh_render_session: top_y=STATUS_H+12, bottom_y=SCREEN_H-4, line_h=15
-        int rows_est = (SCREEN_H - 4 - (STATUS_H + 12)) / 15 + 1;
-        int max_scroll = max(0, total - rows_est);
-        if (sh_scroll < max_scroll) sh_scroll++;
-        return true;
+      // Forward keys straight to the remote — the terminal grid renders whatever it echoes back.
+      // ctrl_sticky is declared at file scope so the status bar can show a CTRL badge.
+
+      // Fn+Tab (0x8C) → arm Ctrl modifier for the next key.
+      if (k == 0x8C) { ctrl_sticky = true; return true; }
+      // Plain Tab passes through to the shell (autocomplete).
+      if (k == 0x09) { sha_send("\t"); return true; }
+
+      // If Ctrl is armed, translate the next letter into a control code.
+      if (ctrl_sticky) {
+        ctrl_sticky = false;
+        if      (k >= 'a' && k <= 'z') { sha_send(String((char)(k - 'a' + 1))); return true; }
+        else if (k >= 'A' && k <= 'Z') { sha_send(String((char)(k - 'A' + 1))); return true; }
+        else if (k == '[')             { sha_send("\x1b"); return true; }   // Ctrl-[ = Esc
+        // Any other key while armed — fall through to normal handling, Ctrl consumed.
       }
-      if (k == KEY_DOWN) { if (sh_scroll > 0) sh_scroll--; return true; }
-      // Forward every key straight to the remote — the shell echoes it back
-      // and draws its own prompt, so we don't need a local input line.
-      if (k == KEY_ENTER || k == 0x0A) { sha_send("\r"); sh_scroll = 0; return true; }
-      if (k == KEY_BKSP)               { sha_send("\x7f"); sh_scroll = 0; return true; }
-      if (k == 0x09)                   { sha_send("\t"); sh_scroll = 0; return true; }
-      if (k >= 1 && k <= 26)           { sha_send(String((char)k)); sh_scroll = 0; return true; }  // Ctrl-A..Ctrl-Z (incl. Ctrl-C=0x03, Ctrl-D=0x04)
-      if (k >= 32 && k < 127)          { sha_send(String((char)k)); sh_scroll = 0; }
+
+      if (k == KEY_UP)    { sha_send("\x1b[A"); return true; }
+      if (k == KEY_DOWN)  { sha_send("\x1b[B"); return true; }
+      if (k == KEY_RIGHT) { sha_send("\x1b[C"); return true; }
+      if (k == KEY_LEFT)  { sha_send("\x1b[D"); return true; }
+      if (k == KEY_ENTER || k == 0x0A) { sha_send("\r"); return true; }
+      if (k == KEY_BKSP)               { sha_send("\x7f"); return true; }
+      if (k >= 1 && k <= 26)           { sha_send(String((char)k)); return true; }
+      if (k >= 32 && k < 127)          { sha_send(String((char)k)); }
       return true;
     }
     case SH_ERROR:
@@ -1348,6 +1585,28 @@ static void draw_status_bar()
   } else {
     u8g2->setFont(u8g2_font_6x10_tf);
     u8g2->drawStr(4, STATUS_H - 5, "no wifi");
+  }
+
+  // Clock in the centre (only when NTP-synced — epoch > 2020)
+  {
+    time_t now = time(nullptr);
+    if (now > 1577836800L) {              // > 2020-01-01
+      struct tm tmv;
+      localtime_r(&now, &tmv);
+      char clk[8];
+      snprintf(clk, sizeof(clk), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+      u8g2->setFont(u8g2_font_6x10_tf);
+      int w = u8g2->getStrWidth(clk);
+      u8g2->drawStr((SCREEN_W - w) / 2, STATUS_H - 5, clk);
+    }
+  }
+
+  // CTRL badge (if sticky Ctrl armed)
+  if (ctrl_sticky) {
+    u8g2->setFont(u8g2_font_6x10_tf);
+    int bw = 28;
+    u8g2->drawFrame(SCREEN_W - 22 - bw - 4, 2, bw, STATUS_H - 4);
+    u8g2->drawStr(SCREEN_W - 22 - bw - 2, STATUS_H - 5, "CTRL");
   }
 
   // Battery placeholder (right)
@@ -1426,6 +1685,8 @@ void setup()
   WiFi.mode(WIFI_STA);
   wifi_load_all();
   wifi_rebuild_multi();
+  tz_load();
+  tz_apply(tz_sel);
   sha_load_all();
   libssh_begin();
   Serial.printf("[boot] %d saved wifi network(s)\r\n", known_count);
