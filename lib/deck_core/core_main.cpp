@@ -9,6 +9,8 @@ static uint32_t last_render_ms = 0;
 
 void deck_setup()
 {
+  launcher_sort();   // static registrars (REGISTER_APP) have run by now
+
   Serial.begin(115200);
   delay(300);
   Serial.println("[boot]");
@@ -42,12 +44,12 @@ void deck_loop()
 
   auto dispatch_key = [](uint8_t k) {
     if (current_app >= 0 && k == CK_ESC) {
-      bool kept = apps[current_app]->handle_key(k);
+      bool kept = deck_app_list()[current_app]->handle_key(k);
       if (!kept) current_app = -1;
     } else if (current_app < 0) {
       launcher_key(k);
     } else {
-      apps[current_app]->handle_key(k);
+      deck_app_list()[current_app]->handle_key(k);
     }
     dirty = true;
   };
@@ -86,7 +88,7 @@ void deck_loop()
 
   // Periodic WiFiMulti reconnect — skip while user is actively doing WiFi setup.
   static uint32_t last_multi_ms = 0;
-  bool wifi_busy = (current_app >= 0 && apps[current_app] == &settings_app &&
+  bool wifi_busy = (current_app >= 0 && deck_app_list()[current_app] == &settings_app &&
                     deck_settings_busy());
   if (!wifi_busy && millis() - last_multi_ms > 10000) {
     last_multi_ms = millis();
@@ -103,7 +105,7 @@ void deck_loop()
   if (dirty) {
     dirty = false;
     if (current_app < 0) launcher_render();
-    else                 apps[current_app]->render();
+    else                 deck_app_list()[current_app]->render();
   }
 
   delay(5);

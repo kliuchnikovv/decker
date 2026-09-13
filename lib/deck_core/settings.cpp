@@ -749,5 +749,6 @@ bool deck_settings_busy()
   return ss == SS_SCAN || ss == SS_PICK || ss == SS_PASS || ss == SS_CONNECT || ss == SS_RESULT;
 }
 
-App settings_app = { "Settings", "wifi + sensors + uptime", 0xF013,
+App settings_app = { "Settings", "wifi + sensors + uptime", 0xF013, 100,
                       settings_enter, settings_key, settings_render };
+REGISTER_APP(settings_app);

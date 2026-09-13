@@ -1,12 +1,6 @@
 #pragma once
 // deck_core — public API. This is the ONLY header apps should include.
 // Everything except App/REGISTER_APP lives in namespace `deck`.
-//
-// NOTE (Task 1 of the firmware/apps split): the App struct here intentionally
-// keeps its ORIGINAL 6 fields (no `order`). Auto-registration (REGISTER_APP)
-// and launcher sorting are introduced in Task 2, once every App initializer
-// in the tree is updated in lockstep. Adding `order` here now would break the
-// existing 4 App initializers, which must keep compiling unchanged in Task 1.
 
 #include <Arduino.h>
 #include <U8g2lib.h>
@@ -17,13 +11,20 @@ struct App {
   const char *name;
   const char *tagline;
   uint16_t    icon;      // nerd-font codepoint, 0 = none
+  int         order;     // launcher sort key (ascending, ties broken by name)
   void (*enter)();
   bool (*handle_key)(uint8_t k);   // return false from an Esc handler to exit the app
   void (*render)();
 };
 
-void deck_register_app(App *a);   // wired up for real in Task 2; declared now so
-                                   // the public header shape matches the end state.
+void deck_register_app(App *a);
+
+// Self-registers an App global at static-init time. Place right after the
+// App's initializer.
+#define REGISTER_APP(appvar) \
+  namespace { struct appvar##_Registrar { \
+    appvar##_Registrar() { deck_register_app(&appvar); } \
+  } appvar##_registrar_instance; }
 
 namespace deck {
   // ---- screen ----

@@ -8,6 +8,7 @@
 #include <WiFi.h>
 #include <WiFiMulti.h>
 #include <BleKeyboard.h>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // pins / I2C addresses
@@ -110,15 +111,13 @@ bool deck_settings_busy();
 void tz_load();
 void tz_apply(int idx);
 
-// main.cpp — still hosts these four Apps and the SSH-side NVS loader for now.
-extern App terminal_app;
-extern App sha_app;
-extern App btkbd_app;
+// main.cpp — still hosts the SSH-side NVS loader for now (App defs there
+// self-register via REGISTER_APP; no longer named here).
 void sha_load_all();
 
 // launcher.cpp
-extern App *apps[];
-extern const int N_APPS;
+std::vector<App*> &deck_app_list();
+void launcher_sort();
 extern int launcher_sel;
 extern int current_app;
 void launcher_render();
