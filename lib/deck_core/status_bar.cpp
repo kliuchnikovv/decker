@@ -57,12 +57,12 @@ void draw_status_bar()
     int bx = SCREEN_W - 58;
     u8g2->setFont(u8g2_font_nerd15_tf);
     if (ble_connected()) {
-      u8g2->drawBox(bx - 1, 1, 18, STATUS_H - 2);
+      u8g2->drawGlyph(bx, 14, 0xF293);          // connected → outline
+    } else {
+      u8g2->drawBox(bx - 1, 1, 18, STATUS_H - 2);   // on, no phone → filled
       u8g2->setDrawColor(0);
       u8g2->drawGlyph(bx, 14, 0xF293);
       u8g2->setDrawColor(1);
-    } else {
-      u8g2->drawGlyph(bx, 14, 0xF293);
     }
   }
 
