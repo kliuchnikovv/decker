@@ -46,4 +46,20 @@ namespace deck {
   void ble_end()   { bt_ble_stop(); }
   size_t ble_write(uint8_t c) { return ble_kbd.write(c); }
   bool ble_connected() { return ble_kbd.isConnected(); }
+  void ble_press(uint8_t k)   { ble_kbd.press(k); }
+  void ble_release(uint8_t k) { ble_kbd.release(k); }
+  bool ble_enabled()          { return bt_enabled; }
+
+  // HID key codes re-exported from BleKeyboard.h (authoritative values, no
+  // drift) — ble.cpp is the only TU that includes BleKeyboard.h.
+  const uint8_t BK_LCTRL     = KEY_LEFT_CTRL;
+  const uint8_t BK_LSHIFT    = KEY_LEFT_SHIFT;
+  const uint8_t BK_ESC       = KEY_ESC;
+  const uint8_t BK_TAB       = KEY_TAB;
+  const uint8_t BK_RETURN    = KEY_RETURN;
+  const uint8_t BK_BACKSPACE = KEY_BACKSPACE;
+  const uint8_t BK_UP        = KEY_UP_ARROW;
+  const uint8_t BK_DOWN      = KEY_DOWN_ARROW;
+  const uint8_t BK_LEFT      = KEY_LEFT_ARROW;
+  const uint8_t BK_RIGHT     = KEY_RIGHT_ARROW;
 }

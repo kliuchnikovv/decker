@@ -7,4 +7,6 @@ bool shift_sticky = false;   // armed Shift for next key (shown in status bar)
 namespace deck {
   bool ctrl_armed()  { return ctrl_sticky; }
   bool shift_armed() { return shift_sticky; }
+  void ctrl_arm(bool v)  { ctrl_sticky = v; }
+  void shift_arm(bool v) { shift_sticky = v; }
 }

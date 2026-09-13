@@ -42,6 +42,8 @@ namespace deck {
                        K_LEFT=0xB4, K_UP=0xB5, K_DOWN=0xB6, K_RIGHT=0xB7, K_TAB=0x09 };
   bool ctrl_armed();
   bool shift_armed();
+  void ctrl_arm(bool v);    // apps outside the sticky-modifier owner (input.cpp)
+  void shift_arm(bool v);   // still need to arm/disarm Ctrl/Shift on key events
 
   // ---- network (SSH) ----
   bool   wifi_connected();
@@ -56,6 +58,13 @@ namespace deck {
   void   ble_end();
   size_t ble_write(uint8_t c);
   bool   ble_connected();
+  void   ble_press(uint8_t k);
+  void   ble_release(uint8_t k);
+  bool   ble_enabled();
+  // HID key codes re-exported from BleKeyboard.h (authoritative values, no
+  // drift — ble.cpp is the only TU that includes BleKeyboard.h).
+  extern const uint8_t BK_LCTRL, BK_LSHIFT, BK_ESC, BK_TAB, BK_RETURN,
+                       BK_BACKSPACE, BK_UP, BK_DOWN, BK_LEFT, BK_RIGHT;
 }
 
 extern "C" const uint8_t u8g2_font_nerd15_tf[];
