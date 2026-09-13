@@ -44,42 +44,69 @@ void draw_status_bar()
     }
   }
 
-  // VPN lock glyph, just left of the battery, when the tunnel is up.
+  // ---- right cluster, drawn right-to-left: [CTRL/SHFT] [BT] [VPN] [NN%] [batt] ----
+  int x = SCREEN_W - 2;
+
+  // Battery icon (drawn primitives — robust vs. missing font glyphs; proportional
+  // fill; an animated fill sweeping up means charging).
+  {
+    const int bw = 16, bh = 9, nub = 2;
+    int by = (STATUS_H - bh) / 2;
+    u8g2->drawBox(x - nub, by + 2, nub, bh - 4);      // + terminal nub
+    int bx0 = x - nub - bw;                           // body left edge
+    u8g2->drawFrame(bx0, by, bw, bh);
+    int inner = bw - 4;
+    int pct = (bat_pct < 0) ? 0 : bat_pct;
+    if (bat_charging) {
+      int fw = 1 + (inner - 1) * ((millis() / 250) % 5) / 4;
+      u8g2->drawBox(bx0 + 2, by + 2, fw, bh - 4);
+    } else {
+      int fw = inner * pct / 100;
+      if (fw > 0) u8g2->drawBox(bx0 + 2, by + 2, fw, bh - 4);
+      if (pct <= 10 && (millis() / 500) % 2) u8g2->drawBox(bx0, by, bw, bh);  // low blink
+    }
+    x = bx0 - 4;
+  }
+
+  // Percent text, left of the icon.
+  if (bat_pct >= 0) {
+    char pb[6];
+    snprintf(pb, sizeof(pb), "%d%%", bat_pct);
+    u8g2->setFont(u8g2_font_6x10_tf);
+    int pw = u8g2->getStrWidth(pb);
+    u8g2->drawStr(x - pw, STATUS_H - 5, pb);
+    x -= pw + 4;
+  }
+
+  // VPN lock glyph.
   if (wg_up) {
     u8g2->setFont(u8g2_font_nerd15_tf);
-    u8g2->drawGlyph(SCREEN_W - 40, 14, 0xF023);
+    u8g2->drawGlyph(x - 16, 14, 0xF023);
+    x -= 16 + 4;
   }
 
-  // Bluetooth glyph, left of the VPN/battery cluster, when the BLE radio is up.
-  // Outline = radio on but no phone; filled (inverted on a box) = phone connected.
-  bool bt_up = ble_active();
-  if (bt_up) {
-    int bx = SCREEN_W - 58;
+  // Bluetooth glyph. Outline = phone connected; filled (inverted on a box) = on/no phone.
+  if (ble_active()) {
+    int bx = x - 18;
     u8g2->setFont(u8g2_font_nerd15_tf);
     if (ble_connected()) {
-      u8g2->drawGlyph(bx, 14, 0xF293);          // connected → outline
+      u8g2->drawGlyph(bx + 1, 14, 0xF293);
     } else {
-      u8g2->drawBox(bx - 1, 1, 18, STATUS_H - 2);   // on, no phone → filled
+      u8g2->drawBox(bx, 1, 18, STATUS_H - 2);
       u8g2->setDrawColor(0);
-      u8g2->drawGlyph(bx, 14, 0xF293);
+      u8g2->drawGlyph(bx + 1, 14, 0xF293);
       u8g2->setDrawColor(1);
     }
+    x -= 18 + 4;
   }
 
-  // CTRL / SHIFT badges (if a sticky modifier is armed). Shift left past the
-  // BT / VPN glyphs so they never overlap.
+  // CTRL / SHIFT badge (if a sticky modifier is armed).
   if (ctrl_sticky || shift_sticky) {
     u8g2->setFont(u8g2_font_6x10_tf);
     int bw = 28;
-    int cluster_left = bt_up ? SCREEN_W - 58 : (wg_up ? SCREEN_W - 40 : SCREEN_W - 22);
-    int bx = cluster_left - bw - 4;
-    u8g2->drawFrame(bx, 2, bw, STATUS_H - 4);
-    u8g2->drawStr(bx + 2, STATUS_H - 5, ctrl_sticky ? "CTRL" : "SHFT");
+    u8g2->drawFrame(x - bw, 2, bw, STATUS_H - 4);
+    u8g2->drawStr(x - bw + 2, STATUS_H - 5, ctrl_sticky ? "CTRL" : "SHFT");
   }
-
-  // Battery placeholder (right)
-  u8g2->setFont(u8g2_font_nerd15_tf);
-  u8g2->drawGlyph(SCREEN_W - 22, 14, 0xF244);
 
   u8g2->drawHLine(0, STATUS_H, SCREEN_W);
 }

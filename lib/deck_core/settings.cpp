@@ -6,7 +6,7 @@
 
 using namespace deck;   // u8g2, SCREEN_W/H, COL_W, ROW_H, LEFT_PAD, STATUS_H, draw_status_bar, TermFont
 
-enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_TZ, SS_FONT, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME };
+enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_BATTERY, SS_SLEEP, SS_TZ, SS_FONT, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME };
 
 // --- time zone catalogue ---
 struct TzEntry { const char *name; int offset_s; };
@@ -80,7 +80,7 @@ static void shtc3_read()
   delay(1);
   Wire.beginTransmission(SHTC3_ADDR);
   Wire.write(0x78); Wire.write(0x66); Wire.endTransmission();
-  delay(5);
+  delay(15);   // normal-mode measurement is up to 12.1ms; 5ms was too short (NACK -> no data)
   Wire.requestFrom((uint8_t)SHTC3_ADDR, (uint8_t)6);
   if (Wire.available() >= 6) {
     uint16_t rawT = (Wire.read() << 8); rawT |= Wire.read(); Wire.read();
@@ -95,10 +95,11 @@ static void shtc3_read()
 void settings_enter() { ss = SS_MAIN; sett_last_sensor_ms = 0; }
 
 // --- Settings top-level menu (SS_MAIN) ---
-static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "VPN",   "Bluetooth", "Sensors", "Time zone", "Font",  "About" };
-static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF023,  0xF293,      0xF2C9,    0xF017,      0xF031,  0xF05A };
-static constexpr int SS_MAIN_N = 7;
+static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "VPN",   "Bluetooth", "Sensors", "Battery", "Sleep",  "Time zone", "Font",  "About" };
+static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF023,  0xF293,      0xF2C9,    0xF244,    0xF186,   0xF017,      0xF031,  0xF05A };
+static constexpr int SS_MAIN_N = 9;
 static int main_sel = 0;
+static int sleep_sel = 0;   // SS_SLEEP field cursor: 0 = light timeout, 1 = deep timeout
 
 // Draw a menu row: optional icon + label; invert-selected background.
 static void draw_menu_row(int y, int row_h, bool sel, uint16_t icon, const char *label)
@@ -123,13 +124,13 @@ static void ss_render_main()
   u8g2->setFont(u8g2_font_10x20_tf);
   u8g2->drawStr(LEFT_PAD, 46, "Settings");
   u8g2->drawHLine(0, 54, SCREEN_W);
-  // 7 items must sit above the footer hint (y=SCREEN_H-8): start higher and
+  // 9 items must sit above the footer hint (y=SCREEN_H-8): start higher and
   // tighten the step so "About" (last row) no longer overlaps the hints line.
-  int y = 78;
-  int row_h = 26;
+  int y = 72;
+  int row_h = 22;
   for (int i = 0; i < SS_MAIN_N; i++) {
     draw_menu_row(y, row_h, i == main_sel, SS_MAIN_ICONS[i], SS_MAIN_ITEMS[i]);
-    y += 30;
+    y += 24;
   }
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
@@ -237,6 +238,64 @@ static void ss_render_sensors()
   row(0xF017, buf);                   // clock
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- Battery diagnostics / calibration (SS_BATTERY) ---
+static void ss_render_battery()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Battery");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+  int y = 82; char buf[80];
+  auto row = [&](uint16_t icon, const char *text) {
+    u8g2->setFont(u8g2_font_nerd15_tf);
+    u8g2->drawGlyph(LEFT_PAD, y, icon);
+    u8g2->setFont(u8g2_font_7x14_tf);
+    u8g2->drawStr(LEFT_PAD + 24, y, text);
+    y += ROW_H + 4;
+  };
+  snprintf(buf, sizeof(buf), "%d %%%s", bat_pct < 0 ? 0 : bat_pct,
+           bat_charging ? "  (charging)" : "");
+  row(0xF244, buf);                                    // battery
+  snprintf(buf, sizeof(buf), "%d.%03d V", bat_mv / 1000, bat_mv % 1000);
+  row(0xF0E7, buf);                                    // bolt
+  snprintf(buf, sizeof(buf), "pin %d mV  x%.3f", bat_raw_pin_mv, bat_cal);
+  row(0xF085, buf);                                    // cogs (raw / cal)
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
+                "[<]/[>] calib  [Enter] save  [Esc] cancel");
+  u8g2->sendBuffer();
+}
+
+// --- Sleep timeouts (SS_SLEEP) ---
+static void ss_render_sleep()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Sleep");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+  char buf[32];
+  auto fmt = [](uint16_t s, char *out, size_t n) {
+    if (s == 0)            snprintf(out, n, "off");
+    else if (s % 60 == 0)  snprintf(out, n, "%d min", s / 60);
+    else                   snprintf(out, n, "%d:%02d", s / 60, s % 60);
+  };
+  auto row = [&](int ry, bool sel, const char *label, uint16_t val) {
+    if (sel) { u8g2->drawBox(0, ry - 16, SCREEN_W, 22); u8g2->setDrawColor(0); }
+    char vb[24]; fmt(val, vb, sizeof(vb));
+    u8g2->setFont(u8g2_font_7x14_tf);
+    u8g2->drawStr(LEFT_PAD + 6, ry, label);
+    u8g2->drawStr(SCREEN_W - 6 - u8g2->getStrWidth(vb), ry, vb);
+    if (sel) u8g2->setDrawColor(1);
+  };
+  row(90,  sleep_sel == 0, "Light sleep after", pwr_light_s);
+  row(120, sleep_sel == 1, "Deep sleep after",  pwr_deep_s);
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, 160, "KEY: tap = light, hold = deep. KEY also wakes.");
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
+                "[up/dn] field  [<]/[>] +-30s  [Enter] save");
   u8g2->sendBuffer();
 }
 
@@ -554,15 +613,36 @@ bool settings_key(uint8_t k)
           case 1:                 ss = SS_VPN;     return true;
           case 2: bt_menu_sel = 0; ss = SS_BT;     return true;
           case 3:                 ss = SS_SENSORS; return true;
-          case 4:                 ss = SS_TZ;      return true;
-          case 5:                 ss = SS_FONT;    return true;
-          case 6:                 ss = SS_MAIN;    return true; // "About" placeholder
+          case 4:                 ss = SS_BATTERY; return true;
+          case 5: sleep_sel = 0;  ss = SS_SLEEP;   return true;
+          case 6:                 ss = SS_TZ;      return true;
+          case 7:                 ss = SS_FONT;    return true;
+          case 8:                 ss = SS_MAIN;    return true; // "About" placeholder
         }
       }
       return false;                              // Esc → launcher
     case SS_SENSORS:
       if (k == CK_ESC) { ss = SS_MAIN; }
       return true;
+    case SS_BATTERY:
+      // Left/Right nudge the calibration scale; Enter saves, Esc reverts.
+      if (k == KEY_LEFT  && bat_cal > 0.80f) { bat_cal -= 0.005f; battery_sample(); }
+      if (k == KEY_RIGHT && bat_cal < 1.20f) { bat_cal += 0.005f; battery_sample(); }
+      if (k == KEY_ENTER) { bat_cfg_save(); ss = SS_MAIN; }
+      if (k == CK_ESC)    { bat_cfg_load(); battery_sample(); ss = SS_MAIN; }
+      return true;
+    case SS_SLEEP: {
+      // Up/Down pick the field; Left/Right change it in 30s steps; Enter saves.
+      uint16_t *v    = (sleep_sel == 0) ? &pwr_light_s : &pwr_deep_s;
+      uint16_t vmax  = (sleep_sel == 0) ? 900 : 3600;   // light <=15min, deep <=60min
+      if (k == KEY_UP || k == KEY_DOWN) sleep_sel ^= 1;
+      if (k == KEY_LEFT)  { *v = (*v >= 30) ? *v - 30 : 0; }
+      if (k == KEY_RIGHT) { *v = (*v + 30 <= vmax) ? *v + 30 : vmax; }
+      if (k == KEY_ENTER) { if (pwr_deep_s && pwr_deep_s < pwr_light_s) pwr_deep_s = pwr_light_s;
+                            pwr_cfg_save(); ss = SS_MAIN; }
+      if (k == CK_ESC)    { pwr_cfg_load(); ss = SS_MAIN; }
+      return true;
+    }
     case SS_TZ:
       if (k == KEY_UP   && tz_sel > 0)        tz_sel--;
       if (k == KEY_DOWN && tz_sel < TZ_N - 1) tz_sel++;
@@ -731,6 +811,8 @@ void settings_render()
   switch (ss) {
     case SS_MAIN:    ss_render_main();    break;
     case SS_SENSORS: ss_render_sensors(); break;
+    case SS_BATTERY: ss_render_battery(); break;
+    case SS_SLEEP:   ss_render_sleep();   break;
     case SS_TZ:      ss_render_tz();      break;
     case SS_FONT:    ss_render_font();    break;
     case SS_WIFI:    ss_render_wifi();    break;

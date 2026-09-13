@@ -24,6 +24,11 @@
 #define CARDKB_ADDR 0x5F
 #define SHTC3_ADDR 0x70
 
+// Battery sense on GPIO4 (ADC1_CH3): VBAT-[R21 200k]-GPIO4-[R23 100k]-GND => /3.
+#define PIN_BAT_ADC 4
+// Side button Key4 on GPIO18 (active-low, hw pull-up); sleep/wake button.
+#define PIN_WAKE_BTN 18
+
 // ---------------------------------------------------------------------------
 // key bindings (verbatim names from the pre-split main.cpp; distinct from the
 // deck::Key enum in the public header, which apps use instead)
@@ -103,6 +108,24 @@ void bt_cfg_save();
 void bt_ble_stop();
 void bt_ble_start();
 void bt_forget_bonds();
+
+// battery.cpp — gauge state (read by status_bar.cpp and settings.cpp)
+extern int   bat_mv;          // smoothed battery voltage, millivolts
+extern int   bat_pct;         // 0..100, -1 = not sampled yet
+extern bool  bat_charging;    // best-effort (no charge-status GPIO on the board)
+extern int   bat_raw_pin_mv;  // last raw ADC reading at the pin (diagnostics)
+extern float bat_cal;         // per-unit calibration scale (NVS)
+void battery_begin();
+void battery_sample();
+void bat_cfg_load();
+void bat_cfg_save();
+
+// core_main.cpp — power/sleep config + idle tracking (Settings edits these)
+extern uint16_t pwr_light_s;      // idle secs -> light sleep (0 = disabled)
+extern uint16_t pwr_deep_s;       // idle secs -> deep sleep  (0 = disabled)
+extern uint32_t last_activity_ms; // reset on any key / button press
+void pwr_cfg_load();
+void pwr_cfg_save();
 
 // settings.cpp
 extern App settings_app;
