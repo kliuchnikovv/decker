@@ -58,13 +58,15 @@ namespace deck {
   Preferences nvs_open(const char *ns, bool readonly);
 
   // ---- BLE (core owns the device) ----
-  bool   ble_begin();
+  bool   ble_begin();          // start advertising, honouring the Settings master toggle
+  void   ble_session_begin();  // start regardless of the master toggle (app-scoped session)
   void   ble_end();
   size_t ble_write(uint8_t c);
-  bool   ble_connected();
+  bool   ble_connected();       // a phone is connected
   void   ble_press(uint8_t k);
   void   ble_release(uint8_t k);
-  bool   ble_enabled();
+  bool   ble_enabled();         // Settings master toggle state
+  bool   ble_active();          // radio is actually up right now
   // HID key codes re-exported from BleKeyboard.h (authoritative values, no
   // drift — ble.cpp is the only TU that includes BleKeyboard.h).
   extern const uint8_t BK_LCTRL, BK_LSHIFT, BK_ESC, BK_TAB, BK_RETURN,

@@ -123,11 +123,13 @@ static void ss_render_main()
   u8g2->setFont(u8g2_font_10x20_tf);
   u8g2->drawStr(LEFT_PAD, 46, "Settings");
   u8g2->drawHLine(0, 54, SCREEN_W);
-  int y = 90;
+  // 7 items must sit above the footer hint (y=SCREEN_H-8): start higher and
+  // tighten the step so "About" (last row) no longer overlaps the hints line.
+  int y = 78;
   int row_h = 26;
   for (int i = 0; i < SS_MAIN_N; i++) {
     draw_menu_row(y, row_h, i == main_sel, SS_MAIN_ICONS[i], SS_MAIN_ITEMS[i]);
-    y += 32;
+    y += 30;
   }
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");

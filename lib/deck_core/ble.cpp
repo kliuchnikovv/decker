@@ -35,6 +35,10 @@ void bt_ble_start()                // (re)start advertising with the current nam
   if (!bt_enabled) return;
   if (!ble_inited) { ble_kbd.setName(bt_devname.c_str()); ble_kbd.begin(); ble_inited = true; }
 }
+void bt_ble_start_forced()         // start the radio regardless of the master toggle
+{                                  // (app session use: BT Keyboard app turns BLE on while open)
+  if (!ble_inited) { ble_kbd.setName(bt_devname.c_str()); ble_kbd.begin(); ble_inited = true; }
+}
 void bt_forget_bonds()             // clear stored pairings (bonds)
 {
   bt_ble_start();                  // NimBLE must be up to touch the bond store
@@ -42,13 +46,15 @@ void bt_forget_bonds()             // clear stored pairings (bonds)
 }
 
 namespace deck {
-  bool ble_begin() { bt_ble_start(); return ble_inited; }
+  bool ble_begin() { bt_ble_start(); return ble_inited; }         // respects master toggle
+  void ble_session_begin() { bt_ble_start_forced(); }             // ignores master (app session)
   void ble_end()   { bt_ble_stop(); }
   size_t ble_write(uint8_t c) { return ble_kbd.write(c); }
   bool ble_connected() { return ble_kbd.isConnected(); }
   void ble_press(uint8_t k)   { ble_kbd.press(k); }
   void ble_release(uint8_t k) { ble_kbd.release(k); }
-  bool ble_enabled()          { return bt_enabled; }
+  bool ble_enabled()          { return bt_enabled; }              // Settings master toggle
+  bool ble_active()           { return ble_inited; }              // radio actually up right now
 
   // HID key codes re-exported from BleKeyboard.h (authoritative values, no
   // drift) — ble.cpp is the only TU that includes BleKeyboard.h.

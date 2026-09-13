@@ -50,12 +50,29 @@ void draw_status_bar()
     u8g2->drawGlyph(SCREEN_W - 40, 14, 0xF023);
   }
 
+  // Bluetooth glyph, left of the VPN/battery cluster, when the BLE radio is up.
+  // Outline = radio on but no phone; filled (inverted on a box) = phone connected.
+  bool bt_up = ble_active();
+  if (bt_up) {
+    int bx = SCREEN_W - 58;
+    u8g2->setFont(u8g2_font_nerd15_tf);
+    if (ble_connected()) {
+      u8g2->drawBox(bx - 1, 1, 18, STATUS_H - 2);
+      u8g2->setDrawColor(0);
+      u8g2->drawGlyph(bx, 14, 0xF293);
+      u8g2->setDrawColor(1);
+    } else {
+      u8g2->drawGlyph(bx, 14, 0xF293);
+    }
+  }
+
   // CTRL / SHIFT badges (if a sticky modifier is armed). Shift left past the
-  // VPN glyph so they never overlap.
+  // BT / VPN glyphs so they never overlap.
   if (ctrl_sticky || shift_sticky) {
     u8g2->setFont(u8g2_font_6x10_tf);
     int bw = 28;
-    int bx = (wg_up ? SCREEN_W - 40 : SCREEN_W - 22) - bw - 4;
+    int cluster_left = bt_up ? SCREEN_W - 58 : (wg_up ? SCREEN_W - 40 : SCREEN_W - 22);
+    int bx = cluster_left - bw - 4;
     u8g2->drawFrame(bx, 2, bw, STATUS_H - 4);
     u8g2->drawStr(bx + 2, STATUS_H - 5, ctrl_sticky ? "CTRL" : "SHFT");
   }
