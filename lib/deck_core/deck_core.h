@@ -1,0 +1,76 @@
+#pragma once
+// deck_core — public API. This is the ONLY header apps should include.
+// Everything except App/REGISTER_APP lives in namespace `deck`.
+
+#include <Arduino.h>
+#include <U8g2lib.h>
+#include <Preferences.h>
+
+// ---- app interface ----
+struct App {
+  const char *name;
+  const char *tagline;
+  uint16_t    icon;      // nerd-font codepoint, 0 = none
+  int         order;     // launcher sort key (ascending, ties broken by name)
+  void (*enter)();
+  bool (*handle_key)(uint8_t k);   // return false from an Esc handler to exit the app
+  void (*render)();
+};
+
+void deck_register_app(App *a);
+
+// Self-registers an App global at static-init time. Place right after the
+// App's initializer.
+#define REGISTER_APP(appvar) \
+  namespace { struct appvar##_Registrar { \
+    appvar##_Registrar() { deck_register_app(&appvar); } \
+  } appvar##_registrar_instance; }
+
+namespace deck {
+  // ---- screen ----
+  extern U8G2 *u8g2;
+  constexpr int SCREEN_W = 400, SCREEN_H = 300, STATUS_H = 18;
+  constexpr int COL_W = 7, ROW_H = 14, LEFT_PAD = 6;
+  void draw_status_bar();
+
+  // ---- fonts ----
+  struct TermFont { const uint8_t *font; int w; int h; const char *name; };
+  const TermFont &term_font();                 // current Settings-selected mono font
+  // Apps that own a live terminal grid (e.g. app-ssh) register a callback here;
+  // core fires it whenever the Settings font picker changes the selection, so the
+  // app can reflow its grid without core calling into an app symbol directly.
+  void set_term_font_cb(void (*cb)());
+
+  // ---- keyboard ----
+  enum Key : uint8_t { K_ENTER=0x0D, K_BKSP=0x08, K_ESC=0x1B,
+                       K_LEFT=0xB4, K_UP=0xB5, K_DOWN=0xB6, K_RIGHT=0xB7, K_TAB=0x09 };
+  bool ctrl_armed();
+  bool shift_armed();
+  void ctrl_arm(bool v);    // apps outside the sticky-modifier owner (input.cpp)
+  void shift_arm(bool v);   // still need to arm/disarm Ctrl/Shift on key events
+
+  // ---- network (SSH) ----
+  bool   wifi_connected();
+  int    wifi_rssi();
+  String wifi_ssid();
+
+  // ---- NVS — each app opens its own namespace ----
+  Preferences nvs_open(const char *ns, bool readonly);
+
+  // ---- BLE (core owns the device) ----
+  bool   ble_begin();          // start advertising, honouring the Settings master toggle
+  void   ble_session_begin();  // start regardless of the master toggle (app-scoped session)
+  void   ble_end();
+  size_t ble_write(uint8_t c);
+  bool   ble_connected();       // a phone is connected
+  void   ble_press(uint8_t k);
+  void   ble_release(uint8_t k);
+  bool   ble_enabled();         // Settings master toggle state
+  bool   ble_active();          // radio is actually up right now
+  // HID key codes re-exported from BleKeyboard.h (authoritative values, no
+  // drift — ble.cpp is the only TU that includes BleKeyboard.h).
+  extern const uint8_t BK_LCTRL, BK_LSHIFT, BK_ESC, BK_TAB, BK_RETURN,
+                       BK_BACKSPACE, BK_UP, BK_DOWN, BK_LEFT, BK_RIGHT;
+}
+
+extern "C" const uint8_t u8g2_font_nerd15_tf[];

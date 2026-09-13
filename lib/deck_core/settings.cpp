@@ -1,0 +1,756 @@
+// Settings app: WiFi setup state machine, VPN, Bluetooth, sensors, time zone,
+// SSH font picker. (Relocated from src/main.cpp ~451-1189.)
+#include "deck_core_internal.h"
+#include <Wire.h>
+#include <time.h>
+
+using namespace deck;   // u8g2, SCREEN_W/H, COL_W, ROW_H, LEFT_PAD, STATUS_H, draw_status_bar, TermFont
+
+enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_TZ, SS_FONT, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME };
+
+// --- time zone catalogue ---
+struct TzEntry { const char *name; int offset_s; };
+static const TzEntry TZ_ENTRIES[] = {
+  { "UTC",              0 },
+  { "UTC+1  CET",       1 * 3600 },
+  { "UTC+2  EET",       2 * 3600 },
+  { "UTC+3  MSK",       3 * 3600 },
+  { "UTC+4  Baku",      4 * 3600 },
+  { "UTC+5  Ekaterinb", 5 * 3600 },
+  { "UTC+7  Novosib",   7 * 3600 },
+  { "UTC+8  Beijing",   8 * 3600 },
+  { "UTC+9  Tokyo",     9 * 3600 },
+  { "UTC-3  Buenos",   -3 * 3600 },
+  { "UTC-5  EST",      -5 * 3600 },
+  { "UTC-6  CST",      -6 * 3600 },
+  { "UTC-7  MST",      -7 * 3600 },
+  { "UTC-8  PST",      -8 * 3600 },
+};
+static constexpr int TZ_N = sizeof(TZ_ENTRIES) / sizeof(TZ_ENTRIES[0]);
+static int tz_sel = 3;   // default = MSK
+
+void tz_apply(int idx)
+{
+  if (idx < 0 || idx >= TZ_N) idx = 0;
+  configTime(TZ_ENTRIES[idx].offset_s, 0, "pool.ntp.org", "time.google.com");
+}
+void tz_load()
+{
+  Preferences prefs;
+  prefs.begin("settings", true);
+  tz_sel = prefs.getUChar("tz", 3);
+  prefs.end();
+  if (tz_sel < 0 || tz_sel >= TZ_N) tz_sel = 3;
+  // tz_sel is private to this file; deck_setup() used to do tz_load(); tz_apply(tz_sel)
+  // back to back, so apply here to keep that one-time boot behavior identical.
+  tz_apply(tz_sel);
+}
+void tz_save()
+{
+  Preferences prefs;
+  prefs.begin("settings", false);
+  prefs.putUChar("tz", (uint8_t)tz_sel);
+  prefs.end();
+}
+
+static SettState ss = SS_MAIN;
+
+// sensor cache
+static float sett_temp_c = NAN, sett_hum = NAN;
+static uint32_t sett_last_sensor_ms = 0;
+
+// scan state
+static int  scan_start_ms = 0;
+static int  scan_pick = 0;
+static int  scan_top  = 0;  // top visible index
+
+// password entry
+static String pass_input;
+static String pending_ssid;
+static bool   pass_show = false;
+
+// connect / result
+static uint32_t connect_start_ms = 0;
+static String result_line1, result_line2;
+
+static void shtc3_read()
+{
+  Wire.beginTransmission(SHTC3_ADDR);
+  Wire.write(0x35); Wire.write(0x17); Wire.endTransmission();
+  delay(1);
+  Wire.beginTransmission(SHTC3_ADDR);
+  Wire.write(0x78); Wire.write(0x66); Wire.endTransmission();
+  delay(5);
+  Wire.requestFrom((uint8_t)SHTC3_ADDR, (uint8_t)6);
+  if (Wire.available() >= 6) {
+    uint16_t rawT = (Wire.read() << 8); rawT |= Wire.read(); Wire.read();
+    uint16_t rawH = (Wire.read() << 8); rawH |= Wire.read(); Wire.read();
+    sett_temp_c = -45.0f + 175.0f * (rawT / 65535.0f);
+    sett_hum    = 100.0f * (rawH / 65535.0f);
+  }
+  Wire.beginTransmission(SHTC3_ADDR);
+  Wire.write(0xB0); Wire.write(0x98); Wire.endTransmission();
+}
+
+void settings_enter() { ss = SS_MAIN; sett_last_sensor_ms = 0; }
+
+// --- Settings top-level menu (SS_MAIN) ---
+static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "VPN",   "Bluetooth", "Sensors", "Time zone", "Font",  "About" };
+static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF023,  0xF293,      0xF2C9,    0xF017,      0xF031,  0xF05A };
+static constexpr int SS_MAIN_N = 7;
+static int main_sel = 0;
+
+// Draw a menu row: optional icon + label; invert-selected background.
+static void draw_menu_row(int y, int row_h, bool sel, uint16_t icon, const char *label)
+{
+  if (sel) {
+    u8g2->setDrawColor(1);
+    u8g2->drawBox(0, y - (row_h - 6), SCREEN_W, row_h);
+    u8g2->setDrawColor(0);
+  }
+  if (icon) {
+    u8g2->setFont(u8g2_font_nerd15_tf);
+    u8g2->drawGlyph(LEFT_PAD, y - 2, icon);
+  }
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD + 24, y, label);
+  if (sel) u8g2->setDrawColor(1);
+}
+
+static void ss_render_main()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Settings");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+  // 7 items must sit above the footer hint (y=SCREEN_H-8): start higher and
+  // tighten the step so "About" (last row) no longer overlaps the hints line.
+  int y = 78;
+  int row_h = 26;
+  for (int i = 0; i < SS_MAIN_N; i++) {
+    draw_menu_row(y, row_h, i == main_sel, SS_MAIN_ICONS[i], SS_MAIN_ITEMS[i]);
+    y += 30;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- Time zone list (SS_TZ) ---
+static int tz_top = 0;
+
+static void ss_render_tz()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Time zone");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int y = 76;
+  int row_h = 18;
+  int max_vis = (SCREEN_H - 20 - y) / row_h;
+  if (tz_sel < tz_top) tz_top = tz_sel;
+  if (tz_sel >= tz_top + max_vis) tz_top = tz_sel - max_vis + 1;
+
+  for (int i = tz_top; i < tz_top + max_vis && i < TZ_N; i++) {
+    bool sel = (i == tz_sel);
+    if (sel) {
+      u8g2->setDrawColor(1);
+      u8g2->drawBox(0, y - 12, SCREEN_W, row_h);
+      u8g2->setDrawColor(0);
+    }
+    char line[48];
+    snprintf(line, sizeof(line), "%s %s",
+             (i == tz_sel && sel) ? "" : " ", TZ_ENTRIES[i].name);
+    u8g2->drawStr(LEFT_PAD + 4, y, line);
+    if (sel) u8g2->setDrawColor(1);
+    y += row_h;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] pick  [Enter] apply  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- Font picker (SS_FONT) ---
+static void ss_render_font()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "SSH font");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int y = 78;
+  int row_h = 22;
+  for (int i = 0; i < TERM_FONT_N; i++) {
+    bool sel = (i == term_font_sel);
+    if (sel) {
+      u8g2->setDrawColor(1);
+      u8g2->drawBox(0, y - 14, SCREEN_W, row_h);
+      u8g2->setDrawColor(0);
+    }
+    u8g2->setFont(TERM_FONTS[i].font);
+    // Small preview: font's own name in itself.
+    char preview[24];
+    snprintf(preview, sizeof(preview), " %s", TERM_FONTS[i].name);
+    u8g2->drawStr(LEFT_PAD + 4, y, preview);
+    if (sel) u8g2->setDrawColor(1);
+    y += row_h;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] pick  [Enter] apply  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- Sensors screen (used to be inline in Settings main) ---
+static void ss_render_sensors()
+{
+  if (millis() - sett_last_sensor_ms > 3000) {
+    sett_last_sensor_ms = millis();
+    shtc3_read();
+  }
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Sensors");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+  int y = 82; char buf[80];
+  auto row = [&](uint16_t icon, const char *text) {
+    u8g2->setFont(u8g2_font_nerd15_tf);
+    u8g2->drawGlyph(LEFT_PAD, y, icon);
+    u8g2->setFont(u8g2_font_7x14_tf);
+    u8g2->drawStr(LEFT_PAD + 24, y, text);
+    y += ROW_H + 4;
+  };
+  if (!isnan(sett_temp_c)) {
+    snprintf(buf, sizeof(buf), "%.1f C", sett_temp_c);
+    row(0xF2C9, buf);                 // thermometer 3/4
+    snprintf(buf, sizeof(buf), "%.0f %%", sett_hum);
+    row(0xF043, buf);                 // tint (drop)
+  } else {
+    row(0xF2C9, "-");
+  }
+  uint32_t up_s = millis() / 1000;
+  snprintf(buf, sizeof(buf), "%02lu:%02lu:%02lu",
+           (unsigned long)(up_s/3600), (unsigned long)((up_s/60)%60),
+           (unsigned long)(up_s%60));
+  row(0xF017, buf);                   // clock
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- WiFi status + sub-actions (SS_WIFI) ---
+static const char *SS_WIFI_ACTIONS[]   = { "Scan & connect", "Known networks" };
+static const uint16_t SS_WIFI_ICONS[]   = { 0xF002,           0xF0C0           };
+static constexpr int SS_WIFI_N = 2;
+static int wifi_sel = 0;
+
+static void ss_render_wifi()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "WiFi");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int y = 76; char buf[80];
+  bool ok = (WiFi.status() == WL_CONNECTED);
+  snprintf(buf, sizeof(buf), "Status: %s", ok ? "connected" : "not connected");
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+  if (ok) {
+    snprintf(buf, sizeof(buf), "SSID:   %s", WiFi.SSID().c_str());
+    u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+    snprintf(buf, sizeof(buf), "IP:     %s", WiFi.localIP().toString().c_str());
+    u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+    snprintf(buf, sizeof(buf), "RSSI:   %ld dBm", (long)WiFi.RSSI());
+    u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+  } else {
+    snprintf(buf, sizeof(buf), "Known:  %d saved", known_count);
+    u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+    y += (ROW_H + 2) * 2;
+  }
+
+  u8g2->drawHLine(0, y + 2, SCREEN_W); y += 26;
+  for (int i = 0; i < SS_WIFI_N; i++) {
+    draw_menu_row(y, 24, i == wifi_sel, SS_WIFI_ICONS[i], SS_WIFI_ACTIONS[i]);
+    y += 28;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- known networks list ---
+static int known_sel = 0;
+
+static void ss_render_known()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Known networks");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+  u8g2->setFont(u8g2_font_7x14_tf);
+  if (known_count == 0) {
+    u8g2->drawStr(LEFT_PAD, 82, "(no saved networks)");
+  } else {
+    if (known_sel >= known_count) known_sel = known_count - 1;
+    int y = 76;
+    for (int i = 0; i < known_count; i++) {
+      char line[80];
+      const char *cur = (WiFi.status() == WL_CONNECTED &&
+                         WiFi.SSID() == known[i].ssid) ? "*" : " ";
+      snprintf(line, sizeof(line), "%s%s %s",
+               (i == known_sel) ? ">" : " ", cur, known[i].ssid.c_str());
+      u8g2->drawStr(LEFT_PAD, y, line);
+      y += ROW_H + 2;
+    }
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
+                "up/down   [Del/Backspace] forget   [Esc] back");
+  u8g2->sendBuffer();
+}
+
+static void start_scan()
+{
+  WiFi.scanDelete();
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(false, true);
+  delay(50);
+  scan_start_ms = millis();
+  // async, show_hidden=false, passive=false, per-channel ms=500
+  WiFi.scanNetworks(true, false, false, 500);
+  scan_pick = 0; scan_top = 0;
+  ss = SS_SCAN;
+}
+
+static void ss_render_scanning()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 62, "Scanning WiFi...");
+  u8g2->setFont(u8g2_font_6x13_tf);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%lus", (unsigned long)((millis() - scan_start_ms) / 1000));
+  u8g2->drawStr(LEFT_PAD, 82, buf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Esc] cancel");
+  u8g2->sendBuffer();
+}
+
+static void ss_tick_scan()
+{
+  int16_t n = WiFi.scanComplete();
+  // guard: give the driver at least ~1.5s before believing a negative result.
+  if (millis() - scan_start_ms < 1500 && n < 0) return;
+  if (n == WIFI_SCAN_RUNNING) return;
+  if (n == WIFI_SCAN_FAILED) {
+    result_line1 = "Scan failed";
+    result_line2 = "check WiFi radio";
+    ss = SS_RESULT; return;
+  }
+  if (n == 0) {
+    result_line1 = "No networks found";
+    result_line2 = "";
+    ss = SS_RESULT; return;
+  }
+  ss = SS_PICK;
+}
+
+static void ss_render_pick()
+{
+  int n = WiFi.scanComplete();
+  if (n < 0) { ss = SS_SCAN; return; }
+
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 44, "Pick network");
+  u8g2->drawHLine(0, 52, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int max_visible = (SCREEN_H - 60) / (ROW_H + 2);
+  if (scan_pick < scan_top) scan_top = scan_pick;
+  if (scan_pick >= scan_top + max_visible) scan_top = scan_pick - max_visible + 1;
+
+  int y = 70;
+  for (int i = scan_top; i < min(n, scan_top + max_visible); i++) {
+    const char *cur    = (i == scan_pick) ? ">" : " ";
+    bool is_known      = wifi_known_index(WiFi.SSID(i)) >= 0;
+    const char *saved  = is_known ? "*" : " ";
+    char line[80];
+    snprintf(line, sizeof(line), "%s%s %-23s %3ld  %s",
+             cur, saved, WiFi.SSID(i).c_str(),
+             (long)WiFi.RSSI(i),
+             (WiFi.encryptionType(i) == WIFI_AUTH_OPEN) ? "open" : "psk");
+    u8g2->drawStr(LEFT_PAD, y, line);
+    y += ROW_H + 2;
+  }
+
+  u8g2->setFont(u8g2_font_6x13_tf);
+  char ftr[80];
+  snprintf(ftr, sizeof(ftr), "%d nets   [Enter] pick   [r] rescan   [Esc] back", n);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, ftr);
+  u8g2->sendBuffer();
+}
+
+static void ss_render_pass()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Password");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  char buf[80];
+  snprintf(buf, sizeof(buf), "SSID: %s", pending_ssid.c_str());
+  u8g2->drawStr(LEFT_PAD, 76, buf);
+
+  u8g2->drawStr(LEFT_PAD, 112, "pass:");
+  String vis;
+  if (pass_show) vis = pass_input;
+  else           for (int i = 0; i < (int)pass_input.length(); i++) vis += '*';
+  int max_input = (SCREEN_W - 2 * LEFT_PAD - 6 * COL_W) / COL_W;
+  if ((int)vis.length() > max_input) vis = vis.substring(vis.length() - max_input);
+  u8g2->drawStr(LEFT_PAD + 6 * COL_W, 112, vis.c_str());
+  if ((millis() / 500) % 2) {
+    int cx = LEFT_PAD + (6 + (int)vis.length()) * COL_W;
+    u8g2->drawStr(cx, 90, "_");
+  }
+
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
+                pass_show ? "[Left] hide   [Enter] connect   [Esc] back"
+                          : "[Left] show   [Enter] connect   [Esc] back");
+  u8g2->sendBuffer();
+}
+
+static void start_connect()
+{
+  WiFi.disconnect(false, true);
+  WiFi.begin(pending_ssid.c_str(), pass_input.c_str());
+  connect_start_ms = millis();
+  ss = SS_CONNECT;
+}
+
+static void ss_render_connect()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 62, "Connecting...");
+  u8g2->setFont(u8g2_font_7x14_tf);
+  char buf[80];
+  snprintf(buf, sizeof(buf), "%s  (%lus)", pending_ssid.c_str(),
+           (unsigned long)((millis() - connect_start_ms) / 1000));
+  u8g2->drawStr(LEFT_PAD, 92, buf);
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Esc] cancel");
+  u8g2->sendBuffer();
+}
+
+static void ss_tick_connect()
+{
+  wl_status_t st = WiFi.status();
+  if (st == WL_CONNECTED) {
+    wifi_add_or_update(pending_ssid, pass_input);
+    result_line1 = "Connected!";
+    result_line2 = String("IP: ") + WiFi.localIP().toString();
+    ss = SS_RESULT;
+    return;
+  }
+  if (millis() - connect_start_ms > 25000) {
+    WiFi.disconnect(false, true);
+    result_line1 = "Connect failed";
+    char buf[32]; snprintf(buf, sizeof(buf), "status=%d", (int)st);
+    result_line2 = String(buf);
+    ss = SS_RESULT;
+  }
+}
+
+static void ss_render_result()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 62, result_line1.c_str());
+  u8g2->setFont(u8g2_font_7x14_tf);
+  u8g2->drawStr(LEFT_PAD, 92, result_line2.c_str());
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] / [Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- Bluetooth settings (SS_BT) ---
+static const char *SS_BT_ITEMS[] = { "Device name", "BLE", "Forget pairings" };
+static constexpr int SS_BT_N = 3;
+static const uint16_t SS_BT_ICONS[] = { 0xF02B, 0xF293, 0xF1F8 };   // tag, bluetooth, trash
+static int    bt_menu_sel = 0;
+static String bt_name_input;                 // scratch for name editing
+static String bt_msg;                        // transient status ("Pairings cleared")
+static uint32_t bt_msg_ms = 0;
+
+static void ss_render_bt()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Bluetooth");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int y = 76; char buf[80];
+  bool conn = ble_kbd.isConnected();
+  const char *st = !bt_enabled ? "off" : (conn ? "connected" : "advertising");
+  snprintf(buf, sizeof(buf), "Status: %s", st);
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+  snprintf(buf, sizeof(buf), "Name:   %s", bt_devname.c_str());
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+  if (bt_msg.length() && millis() - bt_msg_ms < 3000) {
+    u8g2->drawStr(LEFT_PAD, y, bt_msg.c_str());
+  }
+  y += ROW_H + 2;
+
+  u8g2->drawHLine(0, y + 2, SCREEN_W); y += 26;
+  for (int i = 0; i < SS_BT_N; i++) {
+    char label[40];
+    if (i == 1) snprintf(label, sizeof(label), "BLE: %s", bt_enabled ? "on" : "off");
+    else        snprintf(label, sizeof(label), "%s", SS_BT_ITEMS[i]);
+    draw_menu_row(y, 24, i == bt_menu_sel, SS_BT_ICONS[i], label);
+    y += 28;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+static void ss_render_bt_name()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Device name");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  u8g2->drawStr(LEFT_PAD, 90, "name:");
+  String vis = bt_name_input;
+  int max_input = (SCREEN_W - 2 * LEFT_PAD - 6 * COL_W) / COL_W;
+  if ((int)vis.length() > max_input) vis = vis.substring(vis.length() - max_input);
+  u8g2->drawStr(LEFT_PAD + 6 * COL_W, 90, vis.c_str());
+  if ((millis() / 500) % 2) {
+    int cx = LEFT_PAD + (6 + (int)vis.length()) * COL_W;
+    u8g2->drawStr(cx, 90, "_");
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] save   [Esc] cancel");
+  u8g2->sendBuffer();
+}
+
+bool settings_key(uint8_t k)
+{
+  switch (ss) {
+    case SS_MAIN:
+      if (k == KEY_UP)   { main_sel = (main_sel - 1 + SS_MAIN_N) % SS_MAIN_N; return true; }
+      if (k == KEY_DOWN) { main_sel = (main_sel + 1) % SS_MAIN_N; return true; }
+      if (k == KEY_ENTER) {
+        switch (main_sel) {
+          case 0: wifi_sel = 0;   ss = SS_WIFI;    return true;
+          case 1:                 ss = SS_VPN;     return true;
+          case 2: bt_menu_sel = 0; ss = SS_BT;     return true;
+          case 3:                 ss = SS_SENSORS; return true;
+          case 4:                 ss = SS_TZ;      return true;
+          case 5:                 ss = SS_FONT;    return true;
+          case 6:                 ss = SS_MAIN;    return true; // "About" placeholder
+        }
+      }
+      return false;                              // Esc → launcher
+    case SS_SENSORS:
+      if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_TZ:
+      if (k == KEY_UP   && tz_sel > 0)        tz_sel--;
+      if (k == KEY_DOWN && tz_sel < TZ_N - 1) tz_sel++;
+      if (k == KEY_ENTER) { tz_apply(tz_sel); tz_save(); ss = SS_MAIN; }
+      if (k == CK_ESC)   { ss = SS_MAIN; }
+      return true;
+    case SS_FONT:
+      if (k == KEY_UP   && term_font_sel > 0)               term_font_sel--;
+      if (k == KEY_DOWN && term_font_sel < TERM_FONT_N - 1) term_font_sel++;
+      if (k == KEY_ENTER) { term_font_save(); deck_fire_term_font_cb(); ss = SS_MAIN; }
+      if (k == CK_ESC)   { ss = SS_MAIN; }
+      return true;
+    case SS_WIFI:
+      if (k == KEY_UP)   { wifi_sel = (wifi_sel - 1 + SS_WIFI_N) % SS_WIFI_N; }
+      if (k == KEY_DOWN) { wifi_sel = (wifi_sel + 1) % SS_WIFI_N; }
+      if (k == KEY_ENTER) {
+        if (wifi_sel == 0) start_scan();
+        else if (wifi_sel == 1) { known_sel = 0; ss = SS_KNOWN; }
+        else                    { ss = SS_MAIN; }
+      }
+      if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_VPN:
+      if (k == KEY_ENTER) {
+        wg_conf.enabled = !wg_conf.enabled;
+        wg_save();
+        if (wg_conf.enabled) wg_ensure(); else wg_teardown();
+      }
+      if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_KNOWN:
+      if (k == KEY_UP && known_sel > 0) { known_sel--; }
+      if (k == KEY_DOWN && known_sel < known_count - 1) { known_sel++; }
+      if ((k == KEY_BKSP || k == 0x7F) && known_count > 0) {
+        String was = known[known_sel].ssid;
+        wifi_remove(known_sel);
+        if (known_sel >= known_count) known_sel = max(0, known_count - 1);
+        if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == was) {
+          WiFi.disconnect(false, true);
+        }
+      }
+      if (k == CK_ESC) { ss = SS_WIFI; }
+      return true;
+    case SS_SCAN:
+      if (k == CK_ESC) { WiFi.scanDelete(); ss = SS_WIFI; return true; }
+      return true;
+    case SS_PICK: {
+      int n = WiFi.scanComplete();
+      if (k == KEY_UP && scan_pick > 0) { scan_pick--; }
+      if (k == KEY_DOWN && n > 0 && scan_pick < n - 1) { scan_pick++; }
+      if (k == KEY_ENTER && n > 0) {
+        pending_ssid = WiFi.SSID(scan_pick);
+        int ki = wifi_known_index(pending_ssid);
+        if (ki >= 0) {
+          // Skip password entry — use the saved one.
+          pass_input = known[ki].pass;
+          pass_show  = false;
+          start_connect();
+        } else {
+          pass_input = ""; pass_show = false;
+          ss = SS_PASS;
+        }
+      }
+      if (k == 'r' || k == 'R') { start_scan(); }
+      if (k == CK_ESC) { WiFi.scanDelete(); ss = SS_WIFI; }
+      return true;
+    }
+    case SS_PASS:
+      if (k == KEY_BKSP || k == 0x7F) {
+        if (pass_input.length() > 0) pass_input.remove(pass_input.length() - 1);
+      } else if (k == KEY_ENTER) {
+        start_connect();
+      } else if (k == KEY_LEFT) {
+        pass_show = !pass_show;
+      } else if (k == CK_ESC) {
+        ss = SS_PICK;
+      } else if (k >= 32 && k < 127) {
+        pass_input += (char)k;
+      }
+      return true;
+    case SS_CONNECT:
+      if (k == CK_ESC) { WiFi.disconnect(false, true); ss = SS_WIFI; }
+      return true;
+    case SS_RESULT:
+      if (k == KEY_ENTER || k == CK_ESC) { ss = SS_WIFI; }
+      return true;
+    case SS_BT:
+      if (k == KEY_UP)   { bt_menu_sel = (bt_menu_sel - 1 + SS_BT_N) % SS_BT_N; }
+      if (k == KEY_DOWN) { bt_menu_sel = (bt_menu_sel + 1) % SS_BT_N; }
+      if (k == KEY_ENTER) {
+        if (bt_menu_sel == 0) {                 // edit device name
+          bt_name_input = bt_devname; ss = SS_BT_NAME;
+        } else if (bt_menu_sel == 1) {          // toggle BLE on/off
+          bt_enabled = !bt_enabled; bt_cfg_save();
+          if (bt_enabled) bt_ble_start(); else bt_ble_stop();
+        } else {                                // forget pairings
+          bt_forget_bonds();
+          bt_msg = "Pairings cleared"; bt_msg_ms = millis();
+        }
+      }
+      if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_BT_NAME:
+      if (k == KEY_BKSP || k == 0x7F) {
+        if (bt_name_input.length() > 0) bt_name_input.remove(bt_name_input.length() - 1);
+      } else if (k == KEY_ENTER) {
+        bt_devname = bt_name_input.length() ? bt_name_input : String("RLCD Deck");
+        bt_cfg_save();
+        bt_ble_stop();                          // re-advertise with the new name on next use
+        bt_ble_start();
+        ss = SS_BT;
+      } else if (k == CK_ESC) {
+        ss = SS_BT;
+      } else if (k >= 32 && k < 127 && bt_name_input.length() < 24) {
+        bt_name_input += (char)k;
+      }
+      return true;
+  }
+  return false;
+}
+
+// --- VPN status + toggle (SS_VPN). Keys are provisioned over USB serial. ---
+static void ss_render_vpn()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "VPN");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int y = 78; char buf[80];
+
+  const char *st;
+  if      (!wg_conf.enabled)              st = "disabled";
+  else if (!wg_configured())              st = "not configured";
+  else if (WiFi.status() != WL_CONNECTED) st = "no wifi";
+  else if (wg_up)                         st = "up";
+  else                                    st = "connecting...";
+  snprintf(buf, sizeof(buf), "Status: %s", st);
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 4;
+
+  snprintf(buf, sizeof(buf), "Peer:  %s:%u",
+           wg_conf.endpoint.length() ? wg_conf.endpoint.c_str() : "(unset)", wg_conf.port);
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+  snprintf(buf, sizeof(buf), "Addr:  %s", wg_conf.local_ip.c_str());
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
+  snprintf(buf, sizeof(buf), "Keys:  %s",
+           wg_configured() ? "provisioned" : "via USB: wg set ...");
+  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 10;
+
+  u8g2->drawHLine(0, y - 8, SCREEN_W);
+  draw_menu_row(y + 14, 24, true, 0xF023,
+                wg_conf.enabled ? "Turn VPN off" : "Turn VPN on");
+
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] toggle  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+void settings_render()
+{
+  // async scan/connect state ticks each render
+  if (ss == SS_SCAN)    ss_tick_scan();
+  if (ss == SS_CONNECT) ss_tick_connect();
+
+  switch (ss) {
+    case SS_MAIN:    ss_render_main();    break;
+    case SS_SENSORS: ss_render_sensors(); break;
+    case SS_TZ:      ss_render_tz();      break;
+    case SS_FONT:    ss_render_font();    break;
+    case SS_WIFI:    ss_render_wifi();    break;
+    case SS_VPN:     ss_render_vpn();     break;
+    case SS_SCAN:    ss_render_scanning();break;
+    case SS_PICK:    ss_render_pick();    break;
+    case SS_KNOWN:   ss_render_known();   break;
+    case SS_PASS:    ss_render_pass();    break;
+    case SS_CONNECT: ss_render_connect(); break;
+    case SS_RESULT:  ss_render_result();  break;
+    case SS_BT:      ss_render_bt();      break;
+    case SS_BT_NAME: ss_render_bt_name(); break;
+  }
+}
+
+bool deck_settings_busy()
+{
+  return ss == SS_SCAN || ss == SS_PICK || ss == SS_PASS || ss == SS_CONNECT || ss == SS_RESULT;
+}
+
+App settings_app = { "Settings", "wifi + sensors + uptime", 0xF013, 100,
+                      settings_enter, settings_key, settings_render };
+REGISTER_APP(settings_app);
