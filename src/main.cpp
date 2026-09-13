@@ -14,106 +14,6 @@
 using namespace deck;   // u8g2, SCREEN_W/H, COL_W, ROW_H, LEFT_PAD, STATUS_H, draw_status_bar, TermFont
 
 // ============================================================================
-//   TERMINAL APP
-// ============================================================================
-
-static constexpr int TERM_MAX_COLS = (SCREEN_W - 2 * LEFT_PAD) / COL_W;
-static constexpr int TERM_TOP      = 22;
-static constexpr int TERM_PROMPT_H = ROW_H + 6;
-static constexpr int TERM_BOTTOM   = SCREEN_H - TERM_PROMPT_H - 4;
-static constexpr int TERM_VIS_ROWS = (TERM_BOTTOM - TERM_TOP) / ROW_H;
-static constexpr int TERM_HISTORY  = 200;
-
-static String term_history[TERM_HISTORY];
-static int    term_count = 0;
-static int    term_scroll = 0;
-static String term_input;
-
-static void term_push(const String &line)
-{
-  int start = 0;
-  while (start < (int)line.length()) {
-    int len = min(TERM_MAX_COLS, (int)line.length() - start);
-    term_history[term_count % TERM_HISTORY] = line.substring(start, start + len);
-    term_count++;
-    start += len;
-  }
-  if (line.length() == 0) {
-    term_history[term_count % TERM_HISTORY] = "";
-    term_count++;
-  }
-}
-static void term_pushc(const char *s) { term_push(String(s)); }
-
-static void terminal_enter()
-{
-  if (term_count == 0) {
-    term_pushc("RLCD DECK - terminal");
-    term_pushc("Esc = back to launcher");
-    term_pushc("");
-  }
-  term_scroll = 0;
-}
-static bool terminal_key(uint8_t k)
-{
-  if (k == KEY_UP) {
-    int max_off = max(0, term_count - TERM_VIS_ROWS);
-    if (term_scroll < max_off) term_scroll++;
-    return false;
-  }
-  if (k == KEY_DOWN) { if (term_scroll > 0) term_scroll--; return false; }
-  if (k == KEY_BKSP || k == 0x7F) {
-    if (term_input.length() > 0) term_input.remove(term_input.length() - 1);
-    term_scroll = 0; return false;
-  }
-  if (k == KEY_ENTER || k == 0x0A) {
-    term_push(String("> ") + term_input);
-    term_input = ""; term_scroll = 0; return false;
-  }
-  if (k >= 32 && k < 127) { term_input += (char)k; term_scroll = 0; }
-  return false;
-}
-static void terminal_render()
-{
-  u8g2->clearBuffer();
-  u8g2->setDrawColor(1);
-  draw_status_bar();
-  u8g2->setFont(u8g2_font_7x14_tf);
-
-  int bottom = term_count - 1 - term_scroll;
-  int top = bottom - TERM_VIS_ROWS + 1;
-  if (top < 0) top = 0;
-
-  int y = TERM_TOP + ROW_H;
-  for (int ln = top; ln <= bottom; ln++) {
-    if (ln >= 0 && ln < term_count)
-      u8g2->drawStr(LEFT_PAD, y, term_history[ln % TERM_HISTORY].c_str());
-    y += ROW_H;
-  }
-
-  int div_y = SCREEN_H - TERM_PROMPT_H - 2;
-  u8g2->drawHLine(0, div_y, SCREEN_W);
-  if (term_scroll > 0) {
-    char ind[24];
-    snprintf(ind, sizeof(ind), "[-%d]", term_scroll);
-    int w = u8g2->getStrWidth(ind);
-    u8g2->drawStr(SCREEN_W - w - LEFT_PAD, div_y - 2, ind);
-  }
-
-  int py = SCREEN_H - 6;
-  u8g2->drawStr(LEFT_PAD, py, "> ");
-  String vis = term_input;
-  int max_input = TERM_MAX_COLS - 2;
-  if ((int)vis.length() > max_input) vis = vis.substring(vis.length() - max_input);
-  u8g2->drawStr(LEFT_PAD + 2 * COL_W, py, vis.c_str());
-  if ((millis() / 500) % 2) {
-    int cx = LEFT_PAD + (2 + (int)vis.length()) * COL_W;
-    u8g2->drawStr(cx, py, "_");
-  }
-  u8g2->sendBuffer();
-}
-
-// ============================================================================
 //   SSH APP
 // ============================================================================
 
@@ -1245,9 +1145,6 @@ static void bt_render()
 //   APP TABLE ENTRIES (self-register into deck_app_list() via REGISTER_APP)
 // ============================================================================
 
-App terminal_app = { "Terminal", "type + Enter + scroll",  0xF120, 10,
-                      terminal_enter, terminal_key, terminal_render };
-REGISTER_APP(terminal_app);
 App sha_app      = { "SSH",      "connect to a host",      0xF233, 20,
                       sha_enter, sha_key, sha_render };
 REGISTER_APP(sha_app);
