@@ -1,0 +1,49 @@
+// BLE HID keyboard: shared state (BT Keyboard app + Settings > Bluetooth both
+// touch it). Core owns the device; app-btkbd (later task) is a thin consumer
+// via the deck::ble_* wrappers below. (Relocated from src/main.cpp ~84-118.)
+#include "deck_core_internal.h"
+#include <NimBLEDevice.h>   // for deleteAllBonds() (clear pairings)
+
+BleKeyboard ble_kbd("RLCD Deck", "DIY", 100);
+bool   ble_inited = false;
+String bt_devname = "RLCD Deck";   // advertised name (editable in Settings)
+bool   bt_enabled = true;          // master on/off for BLE advertising
+
+void bt_cfg_load()
+{
+  Preferences prefs;
+  prefs.begin("settings", true);
+  bt_devname = prefs.getString("btname", "RLCD Deck");
+  bt_enabled = prefs.getUChar("bten", 1) != 0;
+  prefs.end();
+  if (bt_devname.length() == 0) bt_devname = "RLCD Deck";
+}
+void bt_cfg_save()
+{
+  Preferences prefs;
+  prefs.begin("settings", false);
+  prefs.putString("btname", bt_devname);
+  prefs.putUChar("bten", bt_enabled ? 1 : 0);
+  prefs.end();
+}
+void bt_ble_stop()                 // fully stop the stack (frees the radio)
+{
+  if (ble_inited) { ble_kbd.end(); ble_inited = false; }
+}
+void bt_ble_start()                // (re)start advertising with the current name
+{
+  if (!bt_enabled) return;
+  if (!ble_inited) { ble_kbd.setName(bt_devname.c_str()); ble_kbd.begin(); ble_inited = true; }
+}
+void bt_forget_bonds()             // clear stored pairings (bonds)
+{
+  bt_ble_start();                  // NimBLE must be up to touch the bond store
+  if (ble_inited) NimBLEDevice::deleteAllBonds();
+}
+
+namespace deck {
+  bool ble_begin() { bt_ble_start(); return ble_inited; }
+  void ble_end()   { bt_ble_stop(); }
+  size_t ble_write(uint8_t c) { return ble_kbd.write(c); }
+  bool ble_connected() { return ble_kbd.isConnected(); }
+}
