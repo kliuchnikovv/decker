@@ -36,6 +36,10 @@ namespace deck {
   // ---- fonts ----
   struct TermFont { const uint8_t *font; int w; int h; const char *name; };
   const TermFont &term_font();                 // current Settings-selected mono font
+  // Apps that own a live terminal grid (e.g. app-ssh) register a callback here;
+  // core fires it whenever the Settings font picker changes the selection, so the
+  // app can reflow its grid without core calling into an app symbol directly.
+  void set_term_font_cb(void (*cb)());
 
   // ---- keyboard ----
   enum Key : uint8_t { K_ENTER=0x0D, K_BKSP=0x08, K_ESC=0x1B,

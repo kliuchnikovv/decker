@@ -25,7 +25,6 @@ void deck_setup()
   wifi_rebuild_multi();
   tz_load();     // also applies the loaded time zone (tz_sel is settings.cpp-private)
   term_font_load();
-  sha_load_all();
   bt_cfg_load();
   wg_load();
   libssh_begin();

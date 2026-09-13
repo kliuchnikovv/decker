@@ -1,11 +1,13 @@
 // SSH-terminal mono font table + picker persistence.
 // (Relocated from src/main.cpp ~1300-1313, 1626-1638.)
 //
-// NOTE: term_apply_font() itself stays defined in src/main.cpp for Task 1 —
-// its body reaches into SSH/VT-emulator globals (TERM_COLS, TERM_CELL_W,
-// ssh_pty_resize_current, ...) that are still local to the (not yet
-// extracted) SSH app. Only its declaration is shared, via deck_core_internal.h.
+// term_apply_font() itself now lives in app-ssh (Task 5) — it reaches into the
+// VT-emulator globals that are private to that app. Core only tracks which font
+// is selected and fires a callback the app registers, so core never calls an
+// app symbol directly.
 #include "deck_core_internal.h"
+
+static void (*s_term_font_cb)() = nullptr;
 
 extern const uint8_t u8g2_font_6x12_tf[];
 extern const uint8_t u8g2_font_7x14_tf[];
@@ -29,7 +31,7 @@ void term_font_load()
   prefs.begin("settings", true);
   int f = prefs.getUChar("font", 2);
   prefs.end();
-  term_apply_font(f);
+  term_font_sel = (f >= 0 && f < TERM_FONT_N) ? f : 2;
 }
 void term_font_save()
 {
@@ -41,4 +43,7 @@ void term_font_save()
 
 namespace deck {
   const TermFont &term_font() { return TERM_FONTS[term_font_sel]; }
+  void set_term_font_cb(void (*cb)()) { s_term_font_cb = cb; }
 }
+
+void deck_fire_term_font_cb() { if (s_term_font_cb) s_term_font_cb(); }

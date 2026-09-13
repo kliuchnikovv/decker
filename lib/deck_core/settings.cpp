@@ -570,7 +570,7 @@ bool settings_key(uint8_t k)
     case SS_FONT:
       if (k == KEY_UP   && term_font_sel > 0)               term_font_sel--;
       if (k == KEY_DOWN && term_font_sel < TERM_FONT_N - 1) term_font_sel++;
-      if (k == KEY_ENTER) { term_apply_font(term_font_sel); term_font_save(); ss = SS_MAIN; }
+      if (k == KEY_ENTER) { term_font_save(); deck_fire_term_font_cb(); ss = SS_MAIN; }
       if (k == CK_ESC)   { ss = SS_MAIN; }
       return true;
     case SS_WIFI:

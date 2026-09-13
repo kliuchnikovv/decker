@@ -57,10 +57,9 @@ extern const int TERM_FONT_N;
 extern int term_font_sel;
 void term_font_load();
 void term_font_save();
-// term_apply_font's body still reaches into the SSH/VT-emulator globals that
-// live in src/main.cpp for this task (TERM_COLS, TERM_CELL_W, ssh_pty_resize_current,
-// ...), so its definition stays there too; only the declaration is shared here.
-void term_apply_font(int idx);
+// Fires the callback app-ssh registers via deck::set_term_font_cb(), so core
+// never calls into an app symbol directly when the font selection changes.
+void deck_fire_term_font_cb();
 
 // wifi.cpp
 struct WifiEntry { String ssid; String pass; };
@@ -110,10 +109,6 @@ extern App settings_app;
 bool deck_settings_busy();
 void tz_load();
 void tz_apply(int idx);
-
-// main.cpp — still hosts the SSH-side NVS loader for now (App defs there
-// self-register via REGISTER_APP; no longer named here).
-void sha_load_all();
 
 // launcher.cpp
 std::vector<App*> &deck_app_list();
