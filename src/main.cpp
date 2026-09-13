@@ -1245,13 +1245,13 @@ static void bt_render()
 //   APP TABLE ENTRIES (self-register into deck_app_list() via REGISTER_APP)
 // ============================================================================
 
-App terminal_app = { "Terminal", "type + Enter + scroll",  0xF120, 30,
+App terminal_app = { "Terminal", "type + Enter + scroll",  0xF120, 10,
                       terminal_enter, terminal_key, terminal_render };
 REGISTER_APP(terminal_app);
-App sha_app      = { "SSH",      "connect to a host",      0xF233, 10,
+App sha_app      = { "SSH",      "connect to a host",      0xF233, 20,
                       sha_enter, sha_key, sha_render };
 REGISTER_APP(sha_app);
-App btkbd_app    = { "BT Keyboard", "type to your phone",  0xF293, 20,
+App btkbd_app    = { "BT Keyboard", "type to your phone",  0xF293, 30,
                       bt_enter, bt_key, bt_render };
 REGISTER_APP(btkbd_app);
 
