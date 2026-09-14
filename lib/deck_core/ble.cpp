@@ -4,19 +4,19 @@
 #include "deck_core_internal.h"
 #include <NimBLEDevice.h>   // for deleteAllBonds() (clear pairings)
 
-BleKeyboard ble_kbd("RLCD Deck", "DIY", 100);
+BleKeyboard ble_kbd("Decker", "DIY", 100);
 bool   ble_inited = false;
-String bt_devname = "RLCD Deck";   // advertised name (editable in Settings)
+String bt_devname = "Decker";   // advertised name (editable in Settings)
 bool   bt_enabled = true;          // master on/off for BLE advertising
 
 void bt_cfg_load()
 {
   Preferences prefs;
   prefs.begin("settings", true);
-  bt_devname = prefs.getString("btname", "RLCD Deck");
+  bt_devname = prefs.getString("btname", "Decker");
   bt_enabled = prefs.getUChar("bten", 1) != 0;
   prefs.end();
-  if (bt_devname.length() == 0) bt_devname = "RLCD Deck";
+  if (bt_devname.length() == 0) bt_devname = "Decker";
 }
 void bt_cfg_save()
 {
@@ -28,7 +28,17 @@ void bt_cfg_save()
 }
 void bt_ble_stop()                 // fully stop the stack (frees the radio)
 {
-  if (ble_inited) { ble_kbd.end(); ble_inited = false; }
+  if (ble_inited) {
+    ble_kbd.end();                 // library stub (no-op), kept for symmetry
+    // BleKeyboard::end() doesn't tear NimBLE down, so the GAP device name set on
+    // the first init() stays frozen (init() is guarded by an `initialized` flag).
+    // Really deinit here so a later start() re-runs ble_svc_gap_device_name_set
+    // and rebuilds the advertisement — otherwise a renamed deck keeps advertising
+    // the old name until a reboot. Pass clearAll=false: initialized is reset
+    // either way, and false preserves stored pairings (bonds).
+    NimBLEDevice::deinit(false);
+    ble_inited = false;
+  }
 }
 void bt_ble_start()                // (re)start advertising with the current name
 {

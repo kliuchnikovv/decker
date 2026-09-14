@@ -6,7 +6,7 @@
 
 using namespace deck;   // u8g2, SCREEN_W/H, COL_W, ROW_H, LEFT_PAD, STATUS_H, draw_status_bar, TermFont
 
-enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_BATTERY, SS_SCREEN, SS_SLEEP, SS_TZ, SS_FONT, SS_THEME, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME, SS_TS_KEY };
+enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_BATTERY, SS_SCREEN, SS_SLEEP, SS_TZ, SS_FONT, SS_THEME, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME, SS_TS_KEY, SS_NETWORK, SS_SYSTEM, SS_SOUND };
 
 // --- time zone catalogue ---
 struct TzEntry { const char *name; int offset_s; };
@@ -118,9 +118,11 @@ static void shtc3_read()
 void settings_enter() { ss = SS_MAIN; sett_last_sensor_ms = 0; }
 
 // --- Settings top-level menu (SS_MAIN) ---
-static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "Tailscale", "Bluetooth", "Sensors", "Battery", "Screen", "Time zone", "About" };
-static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF023,      0xF293,      0xF2C9,    0xF244,    0xF108,   0xF017,      0xF05A };
-static constexpr int SS_MAIN_N = 8;
+// Grouped: Network (WiFi/Tailscale/Bluetooth), Screen, Sound (stub), System
+// (Sensors/Battery/Time zone), About.
+static const char *SS_MAIN_ITEMS[]    = { "Network", "Screen", "Sound", "System", "About" };
+static const uint16_t SS_MAIN_ICONS[] = { 0xF0AC,    0xF108,   0xF028,  0xF085,   0xF05A };
+static constexpr int SS_MAIN_N = 5;
 static int main_sel = 0;
 static int sleep_sel = 0;   // SS_SLEEP field cursor: 0 = light timeout, 1 = deep timeout
 
@@ -147,13 +149,11 @@ static void ss_render_main()
   u8g2->setFont(u8g2_font_10x20_tf);
   u8g2->drawStr(LEFT_PAD, 46, "Settings");
   u8g2->drawHLine(0, 54, SCREEN_W);
-  // 9 items must sit above the footer hint (y=SCREEN_H-8): start higher and
-  // tighten the step so "About" (last row) no longer overlaps the hints line.
-  int y = 72;
-  int row_h = 22;
+  // 5 grouped items — roomier spacing (matches the submenu screens).
+  int y = 82;
   for (int i = 0; i < SS_MAIN_N; i++) {
-    draw_menu_row(y, row_h, i == main_sel, SS_MAIN_ICONS[i], SS_MAIN_ITEMS[i]);
-    y += 24;
+    draw_menu_row(y, 24, i == main_sel, SS_MAIN_ICONS[i], SS_MAIN_ITEMS[i]);
+    y += 30;
   }
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
@@ -227,6 +227,24 @@ static void ss_render_font()
   u8g2->sendBuffer();
 }
 
+// --- Generic two-level submenu renderer (Screen / Network / System) ---
+static void ss_render_submenu(const char *title, const char *const *items,
+                              const uint16_t *icons, int n, int sel)
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, title);
+  u8g2->drawHLine(0, 54, SCREEN_W);
+  int y = 82;
+  for (int i = 0; i < n; i++) {
+    draw_menu_row(y, 24, i == sel, icons[i], items[i]);
+    y += 30;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
+  u8g2->sendBuffer();
+}
+
 // --- Screen submenu (SS_SCREEN): display-surface settings ---
 static const char *SS_SCREEN_ITEMS[]    = { "Theme",  "Font",   "Sleep"  };
 static const uint16_t SS_SCREEN_ICONS[] = { 0xF042,   0xF031,   0xF186   };
@@ -235,17 +253,42 @@ static int screen_sel = 0;
 
 static void ss_render_screen()
 {
+  ss_render_submenu("Screen", SS_SCREEN_ITEMS, SS_SCREEN_ICONS, SS_SCREEN_N, screen_sel);
+}
+
+// --- Network submenu (SS_NETWORK): WiFi / Tailscale / Bluetooth ---
+static const char *SS_NETWORK_ITEMS[]    = { "WiFi",  "Tailscale", "Bluetooth" };
+static const uint16_t SS_NETWORK_ICONS[] = { 0xF1EB,  0xF023,      0xF293      };
+static constexpr int SS_NETWORK_N = 3;
+static int network_sel = 0;
+
+static void ss_render_network()
+{
+  ss_render_submenu("Network", SS_NETWORK_ITEMS, SS_NETWORK_ICONS, SS_NETWORK_N, network_sel);
+}
+
+// --- System submenu (SS_SYSTEM): Sensors / Battery / Time zone ---
+static const char *SS_SYSTEM_ITEMS[]    = { "Sensors", "Battery", "Time zone" };
+static const uint16_t SS_SYSTEM_ICONS[] = { 0xF2C9,    0xF244,    0xF017      };
+static constexpr int SS_SYSTEM_N = 3;
+static int system_sel = 0;
+
+static void ss_render_system()
+{
+  ss_render_submenu("System", SS_SYSTEM_ITEMS, SS_SYSTEM_ICONS, SS_SYSTEM_N, system_sel);
+}
+
+// --- Sound (SS_SOUND): placeholder for future audio settings (ES8311/ES7210) ---
+static void ss_render_sound()
+{
   u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
   u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Screen");
+  u8g2->drawStr(LEFT_PAD, 46, "Sound");
   u8g2->drawHLine(0, 54, SCREEN_W);
-  int y = 82;
-  for (int i = 0; i < SS_SCREEN_N; i++) {
-    draw_menu_row(y, 24, i == screen_sel, SS_SCREEN_ICONS[i], SS_SCREEN_ITEMS[i]);
-    y += 30;
-  }
+  u8g2->setFont(u8g2_font_7x14_tf);
+  u8g2->drawStr(LEFT_PAD, 90, "Coming soon");
   u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Esc] back");
   u8g2->sendBuffer();
 }
 
@@ -710,17 +753,41 @@ bool settings_key(uint8_t k)
       if (k == KEY_DOWN) { main_sel = (main_sel + 1) % SS_MAIN_N; return true; }
       if (k == KEY_ENTER) {
         switch (main_sel) {
-          case 0: wifi_sel = 0;    ss = SS_WIFI;    return true;
-          case 1:                  ss = SS_VPN;     return true;
-          case 2: bt_menu_sel = 0; ss = SS_BT;      return true;
-          case 3:                  ss = SS_SENSORS; return true;
-          case 4:                  ss = SS_BATTERY; return true;
-          case 5: screen_sel = 0;  ss = SS_SCREEN;  return true;
-          case 6:                  ss = SS_TZ;      return true;
-          case 7:                  ss = SS_MAIN;    return true; // "About" placeholder
+          case 0: network_sel = 0; ss = SS_NETWORK; return true;
+          case 1: screen_sel = 0;  ss = SS_SCREEN;  return true;
+          case 2:                  ss = SS_SOUND;   return true; // stub for future audio
+          case 3: system_sel = 0;  ss = SS_SYSTEM;  return true;
+          case 4:                  ss = SS_MAIN;    return true; // "About" placeholder
         }
       }
       return false;                              // Esc → launcher
+    case SS_NETWORK:
+      if (k == KEY_UP)   { network_sel = (network_sel - 1 + SS_NETWORK_N) % SS_NETWORK_N; return true; }
+      if (k == KEY_DOWN) { network_sel = (network_sel + 1) % SS_NETWORK_N; return true; }
+      if (k == KEY_ENTER) {
+        switch (network_sel) {
+          case 0: wifi_sel = 0;    ss = SS_WIFI; return true;
+          case 1:                  ss = SS_VPN;  return true;
+          case 2: bt_menu_sel = 0; ss = SS_BT;   return true;
+        }
+      }
+      if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_SYSTEM:
+      if (k == KEY_UP)   { system_sel = (system_sel - 1 + SS_SYSTEM_N) % SS_SYSTEM_N; return true; }
+      if (k == KEY_DOWN) { system_sel = (system_sel + 1) % SS_SYSTEM_N; return true; }
+      if (k == KEY_ENTER) {
+        switch (system_sel) {
+          case 0: ss = SS_SENSORS; return true;
+          case 1: ss = SS_BATTERY; return true;
+          case 2: ss = SS_TZ;      return true;
+        }
+      }
+      if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_SOUND:
+      if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
     case SS_SCREEN:
       if (k == KEY_UP)   { screen_sel = (screen_sel - 1 + SS_SCREEN_N) % SS_SCREEN_N; return true; }
       if (k == KEY_DOWN) { screen_sel = (screen_sel + 1) % SS_SCREEN_N; return true; }
@@ -742,14 +809,14 @@ bool settings_key(uint8_t k)
       return true;
     case SS_SENSORS:
       if (k == KEY_ENTER) { sysmon_sb = !sysmon_sb; sysmon_sb_save(); }
-      if (k == CK_ESC)    { ss = SS_MAIN; }
+      if (k == CK_ESC)    { ss = SS_SYSTEM; }
       return true;
     case SS_BATTERY:
       // Left/Right nudge the calibration scale; Enter saves, Esc reverts.
       if (k == KEY_LEFT  && bat_cal > 0.80f) { bat_cal -= 0.005f; battery_sample(); }
       if (k == KEY_RIGHT && bat_cal < 1.20f) { bat_cal += 0.005f; battery_sample(); }
-      if (k == KEY_ENTER) { bat_cfg_save(); ss = SS_MAIN; }
-      if (k == CK_ESC)    { bat_cfg_load(); battery_sample(); ss = SS_MAIN; }
+      if (k == KEY_ENTER) { bat_cfg_save(); ss = SS_SYSTEM; }
+      if (k == CK_ESC)    { bat_cfg_load(); battery_sample(); ss = SS_SYSTEM; }
       return true;
     case SS_SLEEP: {
       // Up/Down pick the field; Left/Right change it in 30s steps; Enter saves.
@@ -766,8 +833,8 @@ bool settings_key(uint8_t k)
     case SS_TZ:
       if (k == KEY_UP   && tz_sel > 0)        tz_sel--;
       if (k == KEY_DOWN && tz_sel < TZ_N - 1) tz_sel++;
-      if (k == KEY_ENTER) { tz_apply(tz_sel); tz_save(); ss = SS_MAIN; }
-      if (k == CK_ESC)   { ss = SS_MAIN; }
+      if (k == KEY_ENTER) { tz_apply(tz_sel); tz_save(); ss = SS_SYSTEM; }
+      if (k == CK_ESC)   { ss = SS_SYSTEM; }
       return true;
     case SS_FONT:
       if (k == KEY_UP   && term_font_sel > 0)               term_font_sel--;
@@ -781,14 +848,14 @@ bool settings_key(uint8_t k)
       if (k == KEY_ENTER) {
         if (wifi_sel == 0) start_scan();
         else if (wifi_sel == 1) { known_sel = 0; ss = SS_KNOWN; }
-        else                    { ss = SS_MAIN; }
+        else                    { ss = SS_NETWORK; }
       }
-      if (k == CK_ESC) { ss = SS_MAIN; }
+      if (k == CK_ESC) { ss = SS_NETWORK; }
       return true;
     case SS_VPN:   // Tailscale status + toggle
       if (k == KEY_ENTER)        { ts_set_enabled(!ts_is_enabled()); }
       if (k == 'e' || k == 'E')  { ts_key_input = ""; ss = SS_TS_KEY; }
-      if (k == CK_ESC)           { ss = SS_MAIN; }
+      if (k == CK_ESC)           { ss = SS_NETWORK; }
       return true;
     case SS_TS_KEY:   // auth-key text entry
       if (k == KEY_BKSP || k == 0x7F) {
@@ -872,13 +939,13 @@ bool settings_key(uint8_t k)
           bt_msg = "Pairings cleared"; bt_msg_ms = millis();
         }
       }
-      if (k == CK_ESC) { ss = SS_MAIN; }
+      if (k == CK_ESC) { ss = SS_NETWORK; }
       return true;
     case SS_BT_NAME:
       if (k == KEY_BKSP || k == 0x7F) {
         if (bt_name_input.length() > 0) bt_name_input.remove(bt_name_input.length() - 1);
       } else if (k == KEY_ENTER) {
-        bt_devname = bt_name_input.length() ? bt_name_input : String("RLCD Deck");
+        bt_devname = bt_name_input.length() ? bt_name_input : String("Decker");
         bt_cfg_save();
         bt_ble_stop();                          // re-advertise with the new name on next use
         bt_ble_start();
@@ -971,6 +1038,9 @@ void settings_render()
 
   switch (ss) {
     case SS_MAIN:    ss_render_main();    break;
+    case SS_NETWORK: ss_render_network(); break;
+    case SS_SYSTEM:  ss_render_system();  break;
+    case SS_SOUND:   ss_render_sound();   break;
     case SS_SCREEN:  ss_render_screen();  break;
     case SS_THEME:   ss_render_theme();   break;
     case SS_SENSORS: ss_render_sensors(); break;

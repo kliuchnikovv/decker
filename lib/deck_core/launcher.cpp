@@ -27,7 +27,7 @@ void launcher_render()
   u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
   u8g2->setFont(u8g2_font_logisoso28_tr);
   {
-    const char *title = "RLCD DECK";
+    const char *title = "Decker";
     int tw = u8g2->getStrWidth(title);
     // Zone between status bar (y=18) and divider — center vertically & horizontally.
     int zone_top = 18, zone_bot = 62;

@@ -1,4 +1,6 @@
-// Shared status bar (wifi bars, clock, VPN lock glyph, CTRL/SHFT badges, battery).
+// Shared status bar. Layout: network cluster on the LEFT (wifi bars, SSID,
+// Bluetooth, VPN lock), clock in the CENTRE, everything else on the RIGHT
+// (CPU/RAM readout, battery %, battery icon, CTRL/SHFT badges).
 // (Relocated from src/main.cpp ~2357-2415.)
 #include "deck_core_internal.h"
 #include <time.h>
@@ -24,8 +26,7 @@ void draw_status_bar()
     }
     u8g2->setFont(u8g2_font_6x10_tf);
     String s = WiFi.SSID();
-    int maxlen = sysmon_sb ? 7 : 14;    // shrink SSID to make room for the readout
-    if ((int)s.length() > maxlen) s = s.substring(0, maxlen);
+    if ((int)s.length() > 14) s = s.substring(0, 14);
     u8g2->drawStr(26, STATUS_H - 5, s.c_str());
     lx = 26 + u8g2->getStrWidth(s.c_str()) + 6;
   } else {
@@ -34,14 +35,22 @@ void draw_status_bar()
     lx = 4 + u8g2->getStrWidth("no wifi") + 6;
   }
 
-  // CPU% / RAM% readout, left of the centre clock (toggled in Settings -> Sensors).
-  if (sysmon_sb) {
-    uint32_t heap = ESP.getHeapSize();
-    int ram_pct = heap ? (int)(100ULL * (heap - ESP.getFreeHeap()) / heap) : 0;
-    char mb[20];
-    snprintf(mb, sizeof(mb), "C%d%% R%d%%", cpu_load_pct, ram_pct);
-    u8g2->setFont(u8g2_font_6x10_tf);
-    u8g2->drawStr(lx, STATUS_H - 5, mb);
+  // Network glyphs sit together on the left, just past the SSID, growing right:
+  // [signal bars][SSID][BT][VPN].
+  // Bluetooth: plain glyph when advertising; a frame around it marks an active
+  // phone connection (kept non-inverted so it reads cleanly on the left).
+  if (ble_active()) {
+    const int slot = 16;   // the ~10px glyph sits centred at +3
+    u8g2->setFont(u8g2_font_nerd15_tf);
+    u8g2->drawGlyph(lx + 3, 14, 0xF293);
+    if (ble_connected()) u8g2->drawFrame(lx - 1, 1, slot + 2, STATUS_H - 2);
+    lx += slot + 4;
+  }
+  // Tailscale (VPN) lock glyph, when the tunnel is up.
+  if (ts_up) {
+    u8g2->setFont(u8g2_font_nerd15_tf);
+    u8g2->drawGlyph(lx, 14, 0xF023);
+    lx += 16 + 4;
   }
 
   // Clock in the centre (only when NTP-synced — epoch > 2020)
@@ -58,7 +67,7 @@ void draw_status_bar()
     }
   }
 
-  // ---- right cluster, drawn right-to-left: [CTRL/SHFT] [BT] [VPN] [NN%] [batt] ----
+  // ---- right cluster, drawn right-to-left: [CTRL/SHFT] [CPU/RAM] [NN%] [batt] ----
   int x = SCREEN_W - 2;
 
   // Battery icon (drawn primitives — robust vs. missing font glyphs; proportional
@@ -92,26 +101,17 @@ void draw_status_bar()
     x -= pw + 4;
   }
 
-  // Tailscale (VPN) lock glyph, when the tunnel is up.
-  if (ts_up) {
-    u8g2->setFont(u8g2_font_nerd15_tf);
-    u8g2->drawGlyph(x - 16, 14, 0xF023);
-    x -= 16 + 4;
-  }
-
-  // Bluetooth glyph. Outline = phone connected; filled (inverted on a box) = on/no phone.
-  if (ble_active()) {
-    int bx = x - 18;
-    u8g2->setFont(u8g2_font_nerd15_tf);
-    if (ble_connected()) {
-      u8g2->drawGlyph(bx + 1, 14, 0xF293);
-    } else {
-      u8g2->drawBox(bx, 1, 18, STATUS_H - 2);
-      u8g2->setDrawColor(0);
-      u8g2->drawGlyph(bx + 1, 14, 0xF293);
-      u8g2->setDrawColor(1);
-    }
-    x -= 18 + 4;
+  // CPU% / RAM% readout, left of the battery percent (toggled in Settings ->
+  // System -> Sensors). Non-network, so it lives in the right cluster.
+  if (sysmon_sb) {
+    uint32_t heap = ESP.getHeapSize();
+    int ram_pct = heap ? (int)(100ULL * (heap - ESP.getFreeHeap()) / heap) : 0;
+    char mb[20];
+    snprintf(mb, sizeof(mb), "C%d%% R%d%%", cpu_load_pct, ram_pct);
+    u8g2->setFont(u8g2_font_6x10_tf);
+    int mw = u8g2->getStrWidth(mb);
+    u8g2->drawStr(x - mw, STATUS_H - 5, mb);
+    x -= mw + 4;
   }
 
   // CTRL / SHIFT badge (if a sticky modifier is armed).
