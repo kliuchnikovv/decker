@@ -56,16 +56,30 @@
 как fallback.
 
 ### Settings
-Меню с иконками:
+Меню с иконками (верхний уровень): WiFi, VPN, Bluetooth, Sensors,
+Battery, **Screen**, Time zone, About.
 - **WiFi** — статус + `Scan & connect` / `Known networks`.
   Скан асинхронный, список сетей помечает уже сохранённые `*` и
   подключается без запроса пароля. Хранение — `Preferences` "wifi"
   (до 8 сетей). Автоконнект при boot и каждые 10 сек через `WiFiMulti`.
+- **VPN** — WireGuard on/off. Ключи провижинятся по USB-serial
+  (`wg set ...`), хранение в NVS.
+- **Bluetooth** — BLE-клавиатура: имя устройства, master-toggle,
+  forget pairings. NVS.
 - **Sensors** — температура/влажность с SHTC3 + uptime.
+- **Battery** — диагностика/калибровка гейджа (V, %, raw pin, scale).
+- **Screen** — подменю display-настроек:
+  - **Theme** — Dark / Light. Реализовано аппаратной инверсией панели
+    ST7305 (`setInvert()`: `0x21` on = dark/дефолт, `0x20` off = light);
+    инвертируется весь кадр разом (текст, статус-бар, подсветка строк),
+    отдельных правок рендера не требует. Live-превью на up/dn,
+    сохранение по Enter, откат по Esc. NVS `settings`/`theme`.
+    На рефлективном экране без подсветки потребление тем не различается.
+  - **Font** — 5 моно-шрифтов (6x12 / 7x14 / profont15 / 9x15 / 10x20).
+    Меняет terminal grid: пересчёт TERM_COLS/TERM_ROWS +
+    `ssh_channel_change_pty_size` живой сессии. NVS.
+  - **Sleep** — таймауты light/deep sleep (шаг 30с). NVS.
 - **Time zone** — 14 зон (UTC-8..UTC+9), NVS.
-- **Font** — 5 моно-шрифтов (6x12 / 7x14 / profont15 / 9x15 / 10x20).
-  Меняет terminal grid: пересчёт TERM_COLS/TERM_ROWS + `ssh_channel_change_pty_size`
-  живой сессии. NVS.
 - **About** — заглушка.
 
 ### SSH-приложение (LibSSH-ESP32)

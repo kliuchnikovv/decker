@@ -7,8 +7,9 @@
 #include <driver/gpio.h>          // gpio_wakeup_enable for light-sleep button wake
 
 static bool dirty = true;
-// Apps (e.g. app-ssh) call this to force an immediate repaint instead of waiting
-// for the next ~200ms render tick (avoids input/output lag on live sessions).
+// Let apps force an immediate repaint (e.g. app-ssh when mosh/SSH output arrives)
+// instead of waiting for the ~200ms periodic tick. Just raises the dirty flag;
+// safe to call from another FreeRTOS task.
 namespace deck { void request_render() { dirty = true; } }
 static uint32_t last_render_ms = 0;
 // After a button-wake, ignore the still-held press so it doesn't instantly
@@ -105,10 +106,12 @@ void deck_setup()
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(true);          // modem-sleep: radio dozes between beacons (big idle saving)
   battery_begin();
+  sysmon_begin();     // CPU-load idle hooks + status-bar toggle from NVS
   pwr_begin();
   wifi_load_all();
   wifi_rebuild_multi();
   tz_load();     // also applies the loaded time zone (tz_sel is settings.cpp-private)
+  theme_load();  // applies saved light/dark panel inversion
   term_font_load();
   bt_cfg_load();
   ts_cfg_load();
@@ -139,6 +142,7 @@ void deck_loop()
   };
 
   ts_serial_poll();          // USB-serial provisioning: "ts set authkey=..", "ts on/off/show"
+  sysmon_sample();           // CPU-load estimate (self-gated to ~500ms windows)
 
   Wire.requestFrom((uint8_t)CARDKB_ADDR, (uint8_t)1);
   if (Wire.available()) {

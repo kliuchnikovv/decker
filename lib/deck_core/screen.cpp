@@ -13,3 +13,10 @@ void deck_screen_begin()
   lcd.begin(0, U8G2_R1);
   deck::u8g2 = lcd.getU8g2();
 }
+
+// Theme wrapper: the lcd instance is file-private here, so Settings flips the
+// panel-wide inversion through this. dark = the default look (inversion on).
+void deck_screen_set_theme(bool dark)
+{
+  lcd.setInvert(dark);
+}

@@ -50,6 +50,7 @@ void deck_loop();
 
 // screen.cpp
 void deck_screen_begin();   // lcd.begin() + deck::u8g2 = lcd.getU8g2()
+void deck_screen_set_theme(bool dark);   // panel-wide inversion: dark = default look
 
 // input.cpp — sticky modifier state (read-write; deck::ctrl_armed()/shift_armed()
 // in the public header are the read-only accessors apps get).
@@ -119,6 +120,14 @@ void battery_sample();
 void bat_cfg_load();
 void bat_cfg_save();
 
+// sysmon.cpp — CPU load estimate + status-bar toggle (RAM/flash read inline
+// from the ESP API where displayed).
+extern uint8_t cpu_load_pct;   // 0..100, averaged over both cores
+extern bool    sysmon_sb;      // show CPU%+RAM% in the status bar (NVS)
+void sysmon_begin();           // register idle hooks + load the toggle (boot)
+void sysmon_sample();          // recompute cpu_load_pct (call often; self-gated)
+void sysmon_sb_save();
+
 // core_main.cpp — power/sleep config + idle tracking (Settings edits these)
 extern uint16_t pwr_light_s;      // idle secs -> light sleep (0 = disabled)
 extern uint16_t pwr_deep_s;       // idle secs -> deep sleep  (0 = disabled)
@@ -131,6 +140,7 @@ extern App settings_app;
 bool deck_settings_busy();
 void tz_load();
 void tz_apply(int idx);
+void theme_load();   // reads saved theme from NVS and applies it (called at boot)
 
 // launcher.cpp
 std::vector<App*> &deck_app_list();
