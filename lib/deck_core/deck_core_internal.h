@@ -90,6 +90,7 @@ bool ts_is_enabled();
 bool ts_is_configured();
 int  ts_peer_count();
 void ts_set_enabled(bool on);     // Settings toggle
+void ts_set_authkey(const char *k); // Settings auth-key entry
 
 // ble.cpp
 extern BleKeyboard ble_kbd;

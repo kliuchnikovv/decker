@@ -6,7 +6,7 @@
 
 using namespace deck;   // u8g2, SCREEN_W/H, COL_W, ROW_H, LEFT_PAD, STATUS_H, draw_status_bar, TermFont
 
-enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_TZ, SS_FONT, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME };
+enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_TZ, SS_FONT, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME, SS_TS_KEY };
 
 // --- time zone catalogue ---
 struct TzEntry { const char *name; int offset_s; };
@@ -485,6 +485,7 @@ static const uint16_t SS_BT_ICONS[] = { 0xF02B, 0xF293, 0xF1F8 };   // tag, blue
 static int    bt_menu_sel = 0;
 static String bt_name_input;                 // scratch for name editing
 static String bt_msg;                        // transient status ("Pairings cleared")
+static String ts_key_input;                  // scratch for Tailscale auth-key entry
 static uint32_t bt_msg_ms = 0;
 
 static void ss_render_bt()
@@ -586,8 +587,21 @@ bool settings_key(uint8_t k)
       if (k == CK_ESC) { ss = SS_MAIN; }
       return true;
     case SS_VPN:   // Tailscale status + toggle
-      if (k == KEY_ENTER) { ts_set_enabled(!ts_is_enabled()); }
-      if (k == CK_ESC)    { ss = SS_MAIN; }
+      if (k == KEY_ENTER)        { ts_set_enabled(!ts_is_enabled()); }
+      if (k == 'e' || k == 'E')  { ts_key_input = ""; ss = SS_TS_KEY; }
+      if (k == CK_ESC)           { ss = SS_MAIN; }
+      return true;
+    case SS_TS_KEY:   // auth-key text entry
+      if (k == KEY_BKSP || k == 0x7F) {
+        if (ts_key_input.length() > 0) ts_key_input.remove(ts_key_input.length() - 1);
+      } else if (k == KEY_ENTER) {
+        if (ts_key_input.length() > 0) ts_set_authkey(ts_key_input.c_str());
+        ss = SS_VPN;
+      } else if (k == CK_ESC) {
+        ss = SS_VPN;
+      } else if (k >= 32 && k < 127 && ts_key_input.length() < 160) {
+        ts_key_input += (char)k;
+      }
       return true;
     case SS_KNOWN:
       if (k == KEY_UP && known_sel > 0) { known_sel--; }
@@ -719,7 +733,34 @@ static void ss_render_vpn()
                 ts_is_enabled() ? "Turn Tailscale off" : "Turn Tailscale on");
 
   u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] toggle  [Esc] back");
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] toggle  [e] auth key  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- Tailscale auth-key entry (SS_TS_KEY) ---
+static void ss_render_ts_key()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Auth key");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, 78, "tskey-auth-...");
+  // Show the tail of the key (it's long); scroll as it grows.
+  u8g2->setFont(u8g2_font_7x14_tf);
+  String vis = ts_key_input;
+  int max_input = (SCREEN_W - 2 * LEFT_PAD) / COL_W;
+  if ((int)vis.length() > max_input) vis = vis.substring(vis.length() - max_input);
+  u8g2->drawStr(LEFT_PAD, 104, vis.c_str());
+  if ((millis() / 500) % 2) {
+    int cx = LEFT_PAD + (int)vis.length() * COL_W;
+    u8g2->drawStr(cx, 104, "_");
+  }
+  char cnt[24]; snprintf(cnt, sizeof(cnt), "%d chars", (int)ts_key_input.length());
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, 128, cnt);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] save   [Esc] cancel");
   u8g2->sendBuffer();
 }
 
@@ -744,6 +785,7 @@ void settings_render()
     case SS_RESULT:  ss_render_result();  break;
     case SS_BT:      ss_render_bt();      break;
     case SS_BT_NAME: ss_render_bt_name(); break;
+    case SS_TS_KEY:  ss_render_ts_key();  break;
   }
 }
 

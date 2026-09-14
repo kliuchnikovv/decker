@@ -88,6 +88,11 @@ void ts_set_enabled(bool on)
   if (on) ts_ensure();
   else    ts_teardown();
 }
+void ts_set_authkey(const char *k)   // from the on-device Settings entry
+{
+  ts_authkey = k ? k : "";
+  ts_cfg_save();
+}
 
 // --- USB-serial provisioning: "ts set authkey=.. name=.." | on | off | show | clear ---
 static void ts_apply_kv(const String &k, const String &v)
