@@ -1,0 +1,9 @@
+{
+  "name": "mbedtls-chachapoly-esp32",
+  "version": "1.0.0",
+  "description": "ChaCha20, Poly1305 and ChaCha20-Poly1305 for arduino-esp32. The arduino-esp32 precompiled mbedTLS (2.28.x) omits these modules, so any code that calls mbedtls_chacha20_*, mbedtls_poly1305_* or mbedtls_chachapoly_* fails to link. This library supplies those symbols by compiling the upstream mbed TLS 2.28.7 sources against the SDK's mbedTLS headers (the internal library/common.h, which the SDK does not ship, is replaced by a small common_compat.h). Drop-in: link it and the symbols resolve.",
+  "keywords": "mbedtls, chacha20, poly1305, chachapoly, chacha20-poly1305, esp32, arduino, wireguard, tailscale",
+  "license": "Apache-2.0",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}

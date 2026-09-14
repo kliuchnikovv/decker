@@ -6,31 +6,7 @@
  *  Copyright The Mbed TLS Contributors
  *  SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
  */
-/* Vendored from mbed TLS 2.28.7 library/chachapoly.c for the arduino build,
-   whose precompiled mbedTLS omits the ChaChaPoly combiner (MicroLink's ml_noise
-   needs it). The internal "common.h" isn't shipped in the SDK, so it's replaced
-   here by the public config include plus the one byte-macro this file uses. */
-#if !defined(MBEDTLS_CONFIG_FILE)
-#include "mbedtls/config.h"
-#else
-#include MBEDTLS_CONFIG_FILE
-#endif
-#ifndef MBEDTLS_CHACHAPOLY_C
-#define MBEDTLS_CHACHAPOLY_C
-#endif
-#ifndef MBEDTLS_PUT_UINT64_LE
-#define MBEDTLS_PUT_UINT64_LE(n, data, offset)                       \
-    do {                                                             \
-        (data)[(offset) + 0] = (unsigned char)(((n) >>  0) & 0xff);  \
-        (data)[(offset) + 1] = (unsigned char)(((n) >>  8) & 0xff);  \
-        (data)[(offset) + 2] = (unsigned char)(((n) >> 16) & 0xff);  \
-        (data)[(offset) + 3] = (unsigned char)(((n) >> 24) & 0xff);  \
-        (data)[(offset) + 4] = (unsigned char)(((n) >> 32) & 0xff);  \
-        (data)[(offset) + 5] = (unsigned char)(((n) >> 40) & 0xff);  \
-        (data)[(offset) + 6] = (unsigned char)(((n) >> 48) & 0xff);  \
-        (data)[(offset) + 7] = (unsigned char)(((n) >> 56) & 0xff);  \
-    } while (0)
-#endif
+#include "common_compat.h"
 
 #if defined(MBEDTLS_CHACHAPOLY_C)
 

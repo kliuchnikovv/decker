@@ -1,0 +1,13 @@
+{
+  "name": "wireguard_lwip",
+  "version": "0.1.0",
+  "description": "WireGuard for lwIP (MicroLink fork: adds DERP relay + STUN hooks). Reference C crypto.",
+  "license": "BSD-3-Clause",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "flags": ["-DWIREGUARD_CRYPTO_REFC=1", "-Wno-stringop-overread"],
+    "includeDir": "src",
+    "srcFilter": ["-<*>", "+<*.c>", "+<crypto/refc/*.c>", "-<crypto/refc/x25519.c>"]
+  }
+}
