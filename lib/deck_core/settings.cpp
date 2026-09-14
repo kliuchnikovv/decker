@@ -95,7 +95,7 @@ static void shtc3_read()
 void settings_enter() { ss = SS_MAIN; sett_last_sensor_ms = 0; }
 
 // --- Settings top-level menu (SS_MAIN) ---
-static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "VPN",   "Bluetooth", "Sensors", "Time zone", "Font",  "About" };
+static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "Tailscale", "Bluetooth", "Sensors", "Time zone", "Font",  "About" };
 static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF023,  0xF293,      0xF2C9,    0xF017,      0xF031,  0xF05A };
 static constexpr int SS_MAIN_N = 7;
 static int main_sel = 0;
@@ -585,13 +585,9 @@ bool settings_key(uint8_t k)
       }
       if (k == CK_ESC) { ss = SS_MAIN; }
       return true;
-    case SS_VPN:
-      if (k == KEY_ENTER) {
-        wg_conf.enabled = !wg_conf.enabled;
-        wg_save();
-        if (wg_conf.enabled) wg_ensure(); else wg_teardown();
-      }
-      if (k == CK_ESC) { ss = SS_MAIN; }
+    case SS_VPN:   // Tailscale status + toggle
+      if (k == KEY_ENTER) { ts_set_enabled(!ts_is_enabled()); }
+      if (k == CK_ESC)    { ss = SS_MAIN; }
       return true;
     case SS_KNOWN:
       if (k == KEY_UP && known_sel > 0) { known_sel--; }
@@ -684,38 +680,43 @@ bool settings_key(uint8_t k)
   return false;
 }
 
-// --- VPN status + toggle (SS_VPN). Keys are provisioned over USB serial. ---
+// --- Tailscale status + toggle (SS_VPN). Auth key is provisioned over USB serial. ---
 static void ss_render_vpn()
 {
   u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
   u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "VPN");
+  u8g2->drawStr(LEFT_PAD, 46, "Tailscale");
   u8g2->drawHLine(0, 54, SCREEN_W);
 
   u8g2->setFont(u8g2_font_7x14_tf);
   int y = 78; char buf[80];
 
   const char *st;
-  if      (!wg_conf.enabled)              st = "disabled";
-  else if (!wg_configured())              st = "not configured";
+  if      (!ts_is_enabled())              st = "disabled";
+  else if (!ts_is_configured())           st = "no auth key";
   else if (WiFi.status() != WL_CONNECTED) st = "no wifi";
-  else if (wg_up)                         st = "up";
+  else if (ts_up)                         st = "up";
   else                                    st = "connecting...";
   snprintf(buf, sizeof(buf), "Status: %s", st);
   u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 4;
 
-  snprintf(buf, sizeof(buf), "Peer:  %s:%u",
-           wg_conf.endpoint.length() ? wg_conf.endpoint.c_str() : "(unset)", wg_conf.port);
+  if (ts_vpn_ip) {
+    snprintf(buf, sizeof(buf), "IP:    %u.%u.%u.%u",
+             (ts_vpn_ip >> 24) & 0xFF, (ts_vpn_ip >> 16) & 0xFF,
+             (ts_vpn_ip >> 8) & 0xFF, ts_vpn_ip & 0xFF);
+  } else {
+    snprintf(buf, sizeof(buf), "IP:    -");
+  }
   u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
-  snprintf(buf, sizeof(buf), "Addr:  %s", wg_conf.local_ip.c_str());
+  snprintf(buf, sizeof(buf), "Peers: %d", ts_peer_count());
   u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
-  snprintf(buf, sizeof(buf), "Keys:  %s",
-           wg_configured() ? "provisioned" : "via USB: wg set ...");
+  snprintf(buf, sizeof(buf), "Key:   %s",
+           ts_is_configured() ? "provisioned" : "via USB: ts set authkey=");
   u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 10;
 
   u8g2->drawHLine(0, y - 8, SCREEN_W);
   draw_menu_row(y + 14, 24, true, 0xF023,
-                wg_conf.enabled ? "Turn VPN off" : "Turn VPN on");
+                ts_is_enabled() ? "Turn Tailscale off" : "Turn Tailscale on");
 
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] toggle  [Esc] back");

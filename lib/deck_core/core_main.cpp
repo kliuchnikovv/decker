@@ -5,6 +5,9 @@
 #include <libssh_esp32.h>
 
 static bool dirty = true;
+// Apps (e.g. app-ssh) call this to force an immediate repaint instead of waiting
+// for the next ~200ms render tick (avoids input/output lag on live sessions).
+namespace deck { void request_render() { dirty = true; } }
 static uint32_t last_render_ms = 0;
 
 void deck_setup()
@@ -26,7 +29,7 @@ void deck_setup()
   tz_load();     // also applies the loaded time zone (tz_sel is settings.cpp-private)
   term_font_load();
   bt_cfg_load();
-  wg_load();
+  ts_cfg_load();
   libssh_begin();
   Serial.printf("[boot] %d saved wifi network(s)\r\n", known_count);
   if (known_count > 0) wifi_multi.run();
@@ -53,7 +56,7 @@ void deck_loop()
     dirty = true;
   };
 
-  wg_serial_poll();          // USB-serial provisioning: "wg set ...", "wg on/off/show"
+  ts_serial_poll();          // USB-serial provisioning: "ts set authkey=..", "ts on/off/show"
 
   Wire.requestFrom((uint8_t)CARDKB_ADDR, (uint8_t)1);
   if (Wire.available()) {
@@ -93,7 +96,7 @@ void deck_loop()
     last_multi_ms = millis();
     if (wifi_multi_dirty) wifi_rebuild_multi();
     if (known_count > 0 && WiFi.status() != WL_CONNECTED) wifi_multi.run();
-    wg_ensure();     // bring the VPN tunnel up/down alongside the wifi state
+    ts_ensure();     // bring the Tailscale tunnel up alongside the wifi state
   }
 
   if (millis() - last_render_ms > 200) {

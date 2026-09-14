@@ -32,6 +32,7 @@ namespace deck {
   constexpr int SCREEN_W = 400, SCREEN_H = 300, STATUS_H = 18;
   constexpr int COL_W = 7, ROW_H = 14, LEFT_PAD = 6;
   void draw_status_bar();
+  void request_render();   // force an immediate repaint (skip the ~200ms tick)
 
   // ---- fonts ----
   struct TermFont { const uint8_t *font; int w; int h; const char *name; };

@@ -75,23 +75,21 @@ void wifi_remove(int index);
 int  wifi_known_index(const String &ssid);
 void wifi_rebuild_multi();
 
-// vpn.cpp
-struct WgConf {
-  bool     enabled  = false;
-  String   priv;
-  String   pub;
-  String   endpoint;
-  uint16_t port     = 51820;
-  String   local_ip = "10.13.13.3";
-};
-extern WgConf wg_conf;
-extern bool   wg_up;
-bool wg_configured();
-void wg_load();
-void wg_save();
-void wg_teardown();
-void wg_ensure();
-void wg_serial_poll();
+// tailscale.cpp — Tailscale client via MicroLink (replaces the old WireGuard vpn.cpp)
+struct microlink_s;               // opaque MicroLink handle (see microlink.h)
+extern bool     ts_up;            // connected to the tailnet
+extern uint32_t ts_vpn_ip;        // our 100.x address, host byte order
+void ts_cfg_load();
+void ts_cfg_save();
+void ts_ensure();                 // bring MicroLink up when WiFi + clock are ready
+void ts_teardown();
+void ts_serial_poll();            // "ts set authkey=.. | on | off | show"
+struct microlink_s *ts_handle();  // for app-ssh: reach the MicroLink instance
+uint32_t ts_resolve(const char *host);  // MagicDNS/name -> VPN IP (0 if unknown)
+bool ts_is_enabled();
+bool ts_is_configured();
+int  ts_peer_count();
+void ts_set_enabled(bool on);     // Settings toggle
 
 // ble.cpp
 extern BleKeyboard ble_kbd;

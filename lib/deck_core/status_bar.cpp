@@ -44,8 +44,8 @@ void draw_status_bar()
     }
   }
 
-  // VPN lock glyph, just left of the battery, when the tunnel is up.
-  if (wg_up) {
+  // Tailscale lock glyph, just left of the battery, when the tunnel is up.
+  if (ts_up) {
     u8g2->setFont(u8g2_font_nerd15_tf);
     u8g2->drawGlyph(SCREEN_W - 40, 14, 0xF023);
   }
@@ -71,7 +71,7 @@ void draw_status_bar()
   if (ctrl_sticky || shift_sticky) {
     u8g2->setFont(u8g2_font_6x10_tf);
     int bw = 28;
-    int cluster_left = bt_up ? SCREEN_W - 58 : (wg_up ? SCREEN_W - 40 : SCREEN_W - 22);
+    int cluster_left = bt_up ? SCREEN_W - 58 : (ts_up ? SCREEN_W - 40 : SCREEN_W - 22);
     int bx = cluster_left - bw - 4;
     u8g2->drawFrame(bx, 2, bw, STATUS_H - 4);
     u8g2->drawStr(bx + 2, STATUS_H - 5, ctrl_sticky ? "CTRL" : "SHFT");
