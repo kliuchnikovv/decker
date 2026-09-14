@@ -361,6 +361,20 @@ bool microlink_tcp_is_connected(const microlink_tcp_socket_t *sock);
  */
 void microlink_tcp_close(microlink_tcp_socket_t *sock);
 
+/**
+ * @brief Detach the underlying socket fd, transferring ownership to the caller
+ * @param sock Socket handle (freed by this call; do NOT use it afterwards)
+ * @return The connected socket fd, or -1 if sock is NULL
+ *
+ * Frees the wrapper WITHOUT closing the fd, so the caller becomes responsible
+ * for close(fd). Use this to hand a tunnel-routed, already-connected socket to
+ * a library that manages its own fd — e.g. libssh via SSH_OPTIONS_FD: call
+ * microlink_tcp_connect() (which triggers the WG handshake to the peer and
+ * routes through the WG netif), then detach the fd and give it to ssh, which
+ * will do the SSH protocol over it and close it on ssh_free().
+ */
+int microlink_tcp_detach_fd(microlink_tcp_socket_t *sock);
+
 #ifdef __cplusplus
 }
 #endif

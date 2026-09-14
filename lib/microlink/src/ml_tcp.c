@@ -284,3 +284,15 @@ void microlink_tcp_close(microlink_tcp_socket_t *sock) {
     sock->connected = false;
     free(sock);
 }
+
+int microlink_tcp_detach_fd(microlink_tcp_socket_t *sock) {
+    if (!sock) return -1;
+    int fd = sock->fd;
+    /* Transfer fd ownership to the caller: free the wrapper but keep the fd
+     * open. The struct holds no OS resources other than fd. */
+    char ip_str[16];
+    microlink_ip_to_str(sock->peer_ip, ip_str);
+    ESP_LOGI(TAG, "TCP socket to %s:%u fd=%d detached", ip_str, sock->peer_port, fd);
+    free(sock);
+    return fd;
+}

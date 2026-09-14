@@ -34,9 +34,17 @@
 #define CONFIG_ML_DEVICE_NAME ""
 #endif
 
-#ifndef CONFIG_ML_ENABLE_CONFIG_HTTPD
-#define CONFIG_ML_ENABLE_CONFIG_HTTPD 1
-#endif
+// HTTP config server DELIBERATELY DISABLED (left undefined, not 0 — the code is
+// gated by #ifdef, so a "0" would still compile it in). Reasons:
+//  1) Security: it would expose an unauthenticated config web server on our
+//     100.x tailnet IP (auth-key/peer management) — we provision via NVS + the
+//     on-device Settings/serial path instead, so the server is pure attack area.
+//  2) Internal SRAM: dropping the esp_http_server task (its ~4-6KB internal
+//     stack + listen socket + handler buffers) gives the 51KB internal-only
+//     SSH/mosh task the headroom it needs — with the server on, largest internal
+//     block sat right at the 52KB task-stack threshold when the tunnel is up, so
+//     xTaskCreate could fail and wedge app-ssh. The header supplies no-op stubs
+//     when this is undefined; microlink.c guards every call with a NULL check.
 #ifndef CONFIG_ML_CONFIG_MAX_ALLOWED_PEERS
 #define CONFIG_ML_CONFIG_MAX_ALLOWED_PEERS 512
 #endif

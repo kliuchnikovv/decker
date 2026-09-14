@@ -5,6 +5,7 @@
 #include "deck_core_internal.h"
 #include "microlink.h"
 #include <time.h>
+#include <esp_heap_caps.h>
 
 bool     ts_up = false;     // connected to the tailnet
 uint32_t ts_vpn_ip = 0;     // our 100.x address, host byte order
@@ -77,6 +78,23 @@ void ts_ensure()
 microlink_t *ts_handle()                  { return ts_ml; }
 uint32_t     ts_resolve(const char *host) { return ts_ml ? microlink_resolve(ts_ml, host) : 0; }
 
+// Public deck API: open a tunnel-routed TCP socket to a tailnet peer. This is
+// the piece that makes SSH-over-Tailscale actually work: microlink_tcp_connect
+// triggers the WG handshake + DISCO/DERP path to the peer and waits for the
+// tunnel before connecting, which a cold libssh ssh_connect() never does (its
+// SYN would leave before any WG session to the Mac exists → 12s timeout). We
+// hand the connected fd to libssh via SSH_OPTIONS_FD; libssh owns/closes it.
+namespace deck {
+  bool vpn_is_up() { return ts_up; }
+  bool vpn_is_tailnet_ip(uint32_t ip) { return (ip & 0xFFC00000u) == 0x64400000u; } // 100.64.0.0/10
+  int  vpn_tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms) {
+    if (!ts_ml || !ts_up) return -1;
+    microlink_tcp_socket_t *s = microlink_tcp_connect(ts_ml, ip, port, timeout_ms);
+    if (!s) return -1;
+    return microlink_tcp_detach_fd(s);   // frees wrapper, keeps fd open
+  }
+}
+
 // For the Settings screen.
 bool ts_is_enabled()    { return ts_enabled; }
 bool ts_is_configured() { return ts_configured(); }
@@ -111,6 +129,10 @@ static void ts_serial_exec(const String &line)
       ts_enabled, ts_up, ip,
       ts_authkey.length() ? "(set)" : "(empty)",
       ts_devname.length() ? ts_devname.c_str() : "(auto)");
+    Serial.printf("[ts] heap free=%u internal=%u largest_internal=%u (ssh task needs ~52k)\r\n",
+      (unsigned)esp_get_free_heap_size(),
+      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     return;
   }
   if (rest == "on")    { ts_enabled = true;  ts_cfg_save(); ts_ensure();   Serial.println("[ts] enabled");  return; }

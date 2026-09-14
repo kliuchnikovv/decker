@@ -54,6 +54,15 @@ namespace deck {
   bool   wifi_connected();
   int    wifi_rssi();
   String wifi_ssid();
+  // Open a TCP socket to a Tailscale peer THROUGH the WG tunnel and return its
+  // fd (or -1). Unlike a cold connect(), this triggers the WG handshake to the
+  // peer and waits for the tunnel, so the SYN actually reaches a 100.x host over
+  // DERP. Hand the fd to libssh via SSH_OPTIONS_FD; libssh then owns and closes
+  // it. `ip` is host byte order (e.g. build from IPAddress octets). Returns -1
+  // if Tailscale is not connected or the tunnel/connect failed.
+  int    vpn_tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms);
+  bool   vpn_is_up();                    // connected to the tailnet right now
+  bool   vpn_is_tailnet_ip(uint32_t ip); // ip in 100.64.0.0/10 (host byte order)
 
   // ---- NVS — each app opens its own namespace ----
   Preferences nvs_open(const char *ns, bool readonly);
