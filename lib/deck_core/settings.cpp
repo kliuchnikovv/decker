@@ -6,7 +6,7 @@
 
 using namespace deck;   // u8g2, SCREEN_W/H, COL_W, ROW_H, LEFT_PAD, STATUS_H, draw_status_bar, TermFont
 
-enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_BATTERY, SS_SLEEP, SS_TZ, SS_FONT, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME };
+enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_BATTERY, SS_SCREEN, SS_SLEEP, SS_TZ, SS_FONT, SS_THEME, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME };
 
 // --- time zone catalogue ---
 struct TzEntry { const char *name; int offset_s; };
@@ -53,6 +53,29 @@ void tz_save()
   prefs.end();
 }
 
+// --- theme (light / dark panel inversion) ---
+// dark = the deck's original look (ST7305 inversion on); light = inverted.
+static bool theme_dark = true;
+static bool theme_saved = true;   // value on entering SS_THEME, restored on Esc
+
+static void theme_apply() { deck_screen_set_theme(theme_dark); }
+
+void theme_load()
+{
+  Preferences prefs;
+  prefs.begin("settings", true);
+  theme_dark = prefs.getBool("theme", true);
+  prefs.end();
+  theme_apply();   // mirror tz_load(): apply at boot right after loading
+}
+static void theme_save()
+{
+  Preferences prefs;
+  prefs.begin("settings", false);
+  prefs.putBool("theme", theme_dark);
+  prefs.end();
+}
+
 static SettState ss = SS_MAIN;
 
 // sensor cache
@@ -95,9 +118,9 @@ static void shtc3_read()
 void settings_enter() { ss = SS_MAIN; sett_last_sensor_ms = 0; }
 
 // --- Settings top-level menu (SS_MAIN) ---
-static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "VPN",   "Bluetooth", "Sensors", "Battery", "Sleep",  "Time zone", "Font",  "About" };
-static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF023,  0xF293,      0xF2C9,    0xF244,    0xF186,   0xF017,      0xF031,  0xF05A };
-static constexpr int SS_MAIN_N = 9;
+static const char *SS_MAIN_ITEMS[]    = { "WiFi",   "VPN",   "Bluetooth", "Sensors", "Battery", "Screen", "Time zone", "About" };
+static const uint16_t SS_MAIN_ICONS[] = { 0xF1EB,   0xF023,  0xF293,      0xF2C9,    0xF244,    0xF108,   0xF017,      0xF05A };
+static constexpr int SS_MAIN_N = 8;
 static int main_sel = 0;
 static int sleep_sel = 0;   // SS_SLEEP field cursor: 0 = light timeout, 1 = deep timeout
 
@@ -204,6 +227,57 @@ static void ss_render_font()
   u8g2->sendBuffer();
 }
 
+// --- Screen submenu (SS_SCREEN): display-surface settings ---
+static const char *SS_SCREEN_ITEMS[]    = { "Theme",  "Font",   "Sleep"  };
+static const uint16_t SS_SCREEN_ICONS[] = { 0xF042,   0xF031,   0xF186   };
+static constexpr int SS_SCREEN_N = 3;
+static int screen_sel = 0;
+
+static void ss_render_screen()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Screen");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+  int y = 82;
+  for (int i = 0; i < SS_SCREEN_N; i++) {
+    draw_menu_row(y, 24, i == screen_sel, SS_SCREEN_ICONS[i], SS_SCREEN_ITEMS[i]);
+    y += 30;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- Theme picker (SS_THEME): live-previews as you move, saves on Enter ---
+static void ss_render_theme()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Theme");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  static const char *THEME_NAMES[2] = { "Dark", "Light" };  // [0]=dark, [1]=light
+  int sel = theme_dark ? 0 : 1;
+  int y = 90;
+  int row_h = 26;
+  for (int i = 0; i < 2; i++) {
+    bool s = (i == sel);
+    if (s) {
+      u8g2->setDrawColor(1);
+      u8g2->drawBox(0, y - 18, SCREEN_W, row_h);
+      u8g2->setDrawColor(0);
+    }
+    u8g2->setFont(u8g2_font_10x20_tf);
+    u8g2->drawStr(LEFT_PAD + 6, y, THEME_NAMES[i]);
+    if (s) u8g2->setDrawColor(1);
+    y += row_h + 6;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] preview  [Enter] save  [Esc] cancel");
+  u8g2->sendBuffer();
+}
+
 // --- Sensors screen (used to be inline in Settings main) ---
 static void ss_render_sensors()
 {
@@ -217,10 +291,12 @@ static void ss_render_sensors()
   u8g2->drawHLine(0, 54, SCREEN_W);
   int y = 82; char buf[80];
   auto row = [&](uint16_t icon, const char *text) {
-    u8g2->setFont(u8g2_font_nerd15_tf);
-    u8g2->drawGlyph(LEFT_PAD, y, icon);
+    if (icon) {
+      u8g2->setFont(u8g2_font_nerd15_tf);
+      u8g2->drawGlyph(LEFT_PAD, y, icon);
+    }
     u8g2->setFont(u8g2_font_7x14_tf);
-    u8g2->drawStr(LEFT_PAD + 24, y, text);
+    u8g2->drawStr(LEFT_PAD + (icon ? 24 : 0), y, text);
     y += ROW_H + 4;
   };
   if (!isnan(sett_temp_c)) {
@@ -236,8 +312,32 @@ static void ss_render_sensors()
            (unsigned long)(up_s/3600), (unsigned long)((up_s/60)%60),
            (unsigned long)(up_s%60));
   row(0xF017, buf);                   // clock
+
+  // --- system (icon-less text rows: CPU load, RAM heap, flash/sketch) ---
+  y += 4;
+  snprintf(buf, sizeof(buf), "CPU   %d%%", cpu_load_pct);
+  row(0, buf);
+  uint32_t heap = ESP.getHeapSize(), hfree = ESP.getFreeHeap();
+  int heap_pct = heap ? (int)(100ULL * (heap - hfree) / heap) : 0;
+  snprintf(buf, sizeof(buf), "RAM   %d%%  %u/%u KB",
+           heap_pct, (unsigned)((heap - hfree) / 1024), (unsigned)(heap / 1024));
+  row(0, buf);
+  uint32_t sk = ESP.getSketchSize(), skmax = sk + ESP.getFreeSketchSpace();
+  int sk_pct = skmax ? (int)(100ULL * sk / skmax) : 0;
+  snprintf(buf, sizeof(buf), "Flash %d%%  %u/%u KB",
+           sk_pct, (unsigned)(sk / 1024), (unsigned)(skmax / 1024));
+  row(0, buf);
+
+  // --- status-bar toggle (Enter flips it; framed to show it's actionable) ---
+  y += 6;
+  u8g2->setFont(u8g2_font_7x14_tf);
+  snprintf(buf, sizeof(buf), "Status bar CPU+RAM: %s", sysmon_sb ? "ON" : "OFF");
+  int tw = u8g2->getStrWidth(buf);
+  u8g2->drawFrame(LEFT_PAD - 3, y - ROW_H + 1, tw + 6, ROW_H + 6);
+  u8g2->drawStr(LEFT_PAD, y, buf);
+
   u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Esc] back");
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] toggle status bar   [Esc] back");
   u8g2->sendBuffer();
 }
 
@@ -473,7 +573,7 @@ static void ss_render_pass()
   u8g2->drawStr(LEFT_PAD + 6 * COL_W, 112, vis.c_str());
   if ((millis() / 500) % 2) {
     int cx = LEFT_PAD + (6 + (int)vis.length()) * COL_W;
-    u8g2->drawStr(cx, 90, "_");
+    u8g2->drawStr(cx, 112, "_");
   }
 
   u8g2->setFont(u8g2_font_6x13_tf);
@@ -609,20 +709,39 @@ bool settings_key(uint8_t k)
       if (k == KEY_DOWN) { main_sel = (main_sel + 1) % SS_MAIN_N; return true; }
       if (k == KEY_ENTER) {
         switch (main_sel) {
-          case 0: wifi_sel = 0;   ss = SS_WIFI;    return true;
-          case 1:                 ss = SS_VPN;     return true;
-          case 2: bt_menu_sel = 0; ss = SS_BT;     return true;
-          case 3:                 ss = SS_SENSORS; return true;
-          case 4:                 ss = SS_BATTERY; return true;
-          case 5: sleep_sel = 0;  ss = SS_SLEEP;   return true;
-          case 6:                 ss = SS_TZ;      return true;
-          case 7:                 ss = SS_FONT;    return true;
-          case 8:                 ss = SS_MAIN;    return true; // "About" placeholder
+          case 0: wifi_sel = 0;    ss = SS_WIFI;    return true;
+          case 1:                  ss = SS_VPN;     return true;
+          case 2: bt_menu_sel = 0; ss = SS_BT;      return true;
+          case 3:                  ss = SS_SENSORS; return true;
+          case 4:                  ss = SS_BATTERY; return true;
+          case 5: screen_sel = 0;  ss = SS_SCREEN;  return true;
+          case 6:                  ss = SS_TZ;      return true;
+          case 7:                  ss = SS_MAIN;    return true; // "About" placeholder
         }
       }
       return false;                              // Esc → launcher
-    case SS_SENSORS:
+    case SS_SCREEN:
+      if (k == KEY_UP)   { screen_sel = (screen_sel - 1 + SS_SCREEN_N) % SS_SCREEN_N; return true; }
+      if (k == KEY_DOWN) { screen_sel = (screen_sel + 1) % SS_SCREEN_N; return true; }
+      if (k == KEY_ENTER) {
+        switch (screen_sel) {
+          case 0: theme_saved = theme_dark; ss = SS_THEME; return true;
+          case 1:                           ss = SS_FONT;  return true;
+          case 2: sleep_sel = 0;            ss = SS_SLEEP; return true;
+        }
+      }
       if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_THEME:
+      // Up = Dark (top row), Down = Light — apply live so it previews instantly.
+      if (k == KEY_UP   && !theme_dark) { theme_dark = true;  theme_apply(); }
+      if (k == KEY_DOWN &&  theme_dark) { theme_dark = false; theme_apply(); }
+      if (k == KEY_ENTER) { theme_save(); ss = SS_SCREEN; }
+      if (k == CK_ESC)    { theme_dark = theme_saved; theme_apply(); ss = SS_SCREEN; }
+      return true;
+    case SS_SENSORS:
+      if (k == KEY_ENTER) { sysmon_sb = !sysmon_sb; sysmon_sb_save(); }
+      if (k == CK_ESC)    { ss = SS_MAIN; }
       return true;
     case SS_BATTERY:
       // Left/Right nudge the calibration scale; Enter saves, Esc reverts.
@@ -639,8 +758,8 @@ bool settings_key(uint8_t k)
       if (k == KEY_LEFT)  { *v = (*v >= 30) ? *v - 30 : 0; }
       if (k == KEY_RIGHT) { *v = (*v + 30 <= vmax) ? *v + 30 : vmax; }
       if (k == KEY_ENTER) { if (pwr_deep_s && pwr_deep_s < pwr_light_s) pwr_deep_s = pwr_light_s;
-                            pwr_cfg_save(); ss = SS_MAIN; }
-      if (k == CK_ESC)    { pwr_cfg_load(); ss = SS_MAIN; }
+                            pwr_cfg_save(); ss = SS_SCREEN; }
+      if (k == CK_ESC)    { pwr_cfg_load(); ss = SS_SCREEN; }
       return true;
     }
     case SS_TZ:
@@ -652,8 +771,8 @@ bool settings_key(uint8_t k)
     case SS_FONT:
       if (k == KEY_UP   && term_font_sel > 0)               term_font_sel--;
       if (k == KEY_DOWN && term_font_sel < TERM_FONT_N - 1) term_font_sel++;
-      if (k == KEY_ENTER) { term_font_save(); deck_fire_term_font_cb(); ss = SS_MAIN; }
-      if (k == CK_ESC)   { ss = SS_MAIN; }
+      if (k == KEY_ENTER) { term_font_save(); deck_fire_term_font_cb(); ss = SS_SCREEN; }
+      if (k == CK_ESC)   { ss = SS_SCREEN; }
       return true;
     case SS_WIFI:
       if (k == KEY_UP)   { wifi_sel = (wifi_sel - 1 + SS_WIFI_N) % SS_WIFI_N; }
@@ -810,6 +929,8 @@ void settings_render()
 
   switch (ss) {
     case SS_MAIN:    ss_render_main();    break;
+    case SS_SCREEN:  ss_render_screen();  break;
+    case SS_THEME:   ss_render_theme();   break;
     case SS_SENSORS: ss_render_sensors(); break;
     case SS_BATTERY: ss_render_battery(); break;
     case SS_SLEEP:   ss_render_sleep();   break;

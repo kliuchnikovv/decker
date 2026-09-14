@@ -32,6 +32,11 @@ namespace deck {
   constexpr int SCREEN_W = 400, SCREEN_H = 300, STATUS_H = 18;
   constexpr int COL_W = 7, ROW_H = 14, LEFT_PAD = 6;
   void draw_status_bar();
+  // Ask core to repaint on its next loop tick (~5ms) instead of waiting for the
+  // periodic 200ms refresh. Apps with a live, network-driven grid (e.g. app-ssh
+  // over mosh/SSH) call this when new output arrives so the screen tracks input
+  // without visible lag. Safe to call from another task — just sets a flag.
+  void request_render();
 
   // ---- fonts ----
   struct TermFont { const uint8_t *font; int w; int h; const char *name; };

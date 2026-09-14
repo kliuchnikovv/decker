@@ -31,6 +31,9 @@ public:
   void begin(uint8_t tile_buf_height = 0, const u8g2_cb_t *rotation = U8G2_R0);
   void reset();
   void fullInit();
+  // Panel-wide inversion (ST7305 0x21 on / 0x20 off). fullInit() leaves it ON,
+  // which is the deck's default "dark" look; setInvert(false) is the light theme.
+  void setInvert(bool on);
 
   U8G2 *getU8g2()
   {

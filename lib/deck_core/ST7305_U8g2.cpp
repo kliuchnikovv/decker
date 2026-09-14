@@ -217,6 +217,11 @@ void ST7305_U8g2::begin(uint8_t tile_buf_height, const u8g2_cb_t *rotation)
   u8g2_SetPowerSave(u, 0);
 }
 
+void ST7305_U8g2::setInvert(bool on)
+{
+  _cmd(on ? 0x21 : 0x20);   // ST7305: 0x21 = inversion on, 0x20 = off
+}
+
 void ST7305_U8g2::fullInit()
 {
   reset();

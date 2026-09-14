@@ -11,6 +11,7 @@ void draw_status_bar()
 {
   u8g2->setDrawColor(1);
 
+  int lx;   // running x just past the left-side text (for the optional sysmon readout)
   bool ok = (WiFi.status() == WL_CONNECTED);
   if (ok) {
     long rssi = WiFi.RSSI();
@@ -23,11 +24,24 @@ void draw_status_bar()
     }
     u8g2->setFont(u8g2_font_6x10_tf);
     String s = WiFi.SSID();
-    if ((int)s.length() > 14) s = s.substring(0, 14);
+    int maxlen = sysmon_sb ? 7 : 14;    // shrink SSID to make room for the readout
+    if ((int)s.length() > maxlen) s = s.substring(0, maxlen);
     u8g2->drawStr(26, STATUS_H - 5, s.c_str());
+    lx = 26 + u8g2->getStrWidth(s.c_str()) + 6;
   } else {
     u8g2->setFont(u8g2_font_6x10_tf);
     u8g2->drawStr(4, STATUS_H - 5, "no wifi");
+    lx = 4 + u8g2->getStrWidth("no wifi") + 6;
+  }
+
+  // CPU% / RAM% readout, left of the centre clock (toggled in Settings -> Sensors).
+  if (sysmon_sb) {
+    uint32_t heap = ESP.getHeapSize();
+    int ram_pct = heap ? (int)(100ULL * (heap - ESP.getFreeHeap()) / heap) : 0;
+    char mb[20];
+    snprintf(mb, sizeof(mb), "C%d%% R%d%%", cpu_load_pct, ram_pct);
+    u8g2->setFont(u8g2_font_6x10_tf);
+    u8g2->drawStr(lx, STATUS_H - 5, mb);
   }
 
   // Clock in the centre (only when NTP-synced — epoch > 2020)
