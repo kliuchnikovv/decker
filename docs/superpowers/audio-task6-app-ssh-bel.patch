@@ -1,0 +1,45 @@
+Task 6 (SSH BEL -> beep) — apply to the app-ssh repo, NOT this firmware repo.
+
+WHY DEFERRED: app-ssh is a shared repo used by main and every branch. This
+change calls deck::audio_notify(), which exists only once the audio branch's
+deck_core (audio HAL) is merged to main. Committing it before that merge would
+break main's build. Apply this AFTER worktree-audio (deck_core audio API) is
+merged to main.
+
+Target: /Users/kliuchnikovv/Desktop/app-ssh/src/app_ssh.cpp  (normal-state VT
+parser). Do NOT touch the other 0x07 at ~line 334 — that is the OSC-string
+terminator and must stay `if (c == 0x07) { ts = TS_NORM; }`.
+
+--- Change (line ~400) ---
+- was:
+    if (c == 0x07) continue;                                   // bell
+- to:
+    if (c == 0x07) { deck::audio_notify(deck::NOTIFY_BELL); continue; }  // bell -> beep
+
+app_ssh.cpp already includes <deck_core.h> and uses the deck:: namespace, so no
+new include is needed.
+
+--- Applyable unified diff (run from the app-ssh repo root) ---
+Save as bel.patch and `git apply bel.patch`:
+
+diff --git a/src/app_ssh.cpp b/src/app_ssh.cpp
+--- a/src/app_ssh.cpp
++++ b/src/app_ssh.cpp
+@@ -397,7 +397,7 @@
+     if (c == '\r') { term_col = 0; continue; }
+     if (c == '\n') { term_newline(); continue; }
+     if (c == '\b') { if (term_col > 0) term_col--; continue; }
+-    if (c == 0x07) continue;                                   // bell
++    if (c == 0x07) { deck::audio_notify(deck::NOTIFY_BELL); continue; }  // bell -> beep
+     if (c == '\t') {
+       int next = ((term_col / 8) + 1) * 8;
+       if (next >= TERM_COLS) next = TERM_COLS - 1;
+
+Then commit in the app-ssh repo:
+  git -C /Users/kliuchnikovv/Desktop/app-ssh add src/app_ssh.cpp
+  git -C /Users/kliuchnikovv/Desktop/app-ssh commit -m "feat(ssh): ring the speaker on terminal BEL (0x07)"
+
+On-device test after applying + flashing: in an SSH session on the deck run
+`printf '\a'` -> single beep; `sleep 3; printf '\a'` -> beep on completion;
+`for i in 1 2 3 4 5; do printf '\a'; done` -> coalesced (~1-2 beeps, 150ms
+debounce); Settings -> Sound -> Enabled off -> silent.
