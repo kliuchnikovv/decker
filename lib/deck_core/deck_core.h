@@ -85,6 +85,16 @@ namespace deck {
   // drift — ble.cpp is the only TU that includes BleKeyboard.h).
   extern const uint8_t BK_LCTRL, BK_LSHIFT, BK_ESC, BK_TAB, BK_RETURN,
                        BK_BACKSPACE, BK_UP, BK_DOWN, BK_LEFT, BK_RIGHT;
+
+  // ---- audio ----
+  enum Notify : uint8_t { NOTIFY_BELL = 0, NOTIFY_CONNECT = 1, NOTIFY_ERROR = 2 };
+  void audio_notify(Notify n);       // enqueue a named notification (non-blocking)
+  void audio_beep(int freq_hz, int ms); // enqueue an arbitrary tone (non-blocking)
+  void audio_set_enabled(bool on);
+  bool audio_enabled();
+  void audio_set_volume(int pct);    // 0..100
+  int  audio_volume();
+  bool audio_available();            // ES8311 detected & inited
 }
 
 extern "C" const uint8_t u8g2_font_nerd15_tf[];

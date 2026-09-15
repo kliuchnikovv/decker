@@ -103,6 +103,8 @@ void deck_setup()
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(100000);
 
+  audio_begin();
+
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(true);          // modem-sleep: radio dozes between beacons (big idle saving)
   battery_begin();

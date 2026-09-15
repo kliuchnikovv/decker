@@ -1,0 +1,240 @@
+#include "deck_core_internal.h"
+#include <Preferences.h>
+#include <Wire.h>
+#include "driver/i2s.h"   // core 2.0.17 / IDF 4.4 legacy API
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+
+bool audio_ok = false;
+static bool  a_enabled = true;
+static int   a_volume  = 70;   // 0..100
+
+// --- Playback queue + dedicated task (keeps callers non-blocking) ---
+struct ToneReq { int freq; int ms; };
+static QueueHandle_t audio_q = nullptr;
+static void play_tone(int freq_hz, int ms);   // fwd decl: defined below, run only from audio_task
+static void i2s_tx_begin();                    // fwd decl: MCLK must run before ES8311 clock config
+
+static void audio_task(void *) {
+  ToneReq r;
+  for (;;) {
+    if (xQueueReceive(audio_q, &r, portMAX_DELAY) == pdTRUE) {
+      play_tone(r.freq, r.ms);
+    }
+  }
+}
+
+void audio_cfg_load() {
+  Preferences p; p.begin("audio", true);
+  a_enabled = p.getBool("en", true);
+  a_volume  = p.getUChar("vol", 70);
+  p.end();
+}
+void audio_cfg_save() {
+  Preferences p; p.begin("audio", false);
+  p.putBool("en", a_enabled);
+  p.putUChar("vol", (uint8_t)a_volume);
+  p.end();
+}
+
+// --- ES8311 I2C register helpers ---
+static bool es8311_w(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(ES8311_ADDR);
+  Wire.write(reg); Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+static int es8311_r(uint8_t reg) {
+  Wire.beginTransmission(ES8311_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return -1;
+  if (Wire.requestFrom((int)ES8311_ADDR, 1) != 1) return -1;
+  return Wire.read();
+}
+
+// ES8311 DAC-output init — external MCLK on GPIO16, MCLK = 256 x fs, 16-bit
+// standard I2S. Register VALUES from Waveshare's esp_codec_dev es8311 driver,
+// but ORDERED to match ESPHome's working es8311 component: assert reset FIRST,
+// configure clock/format/enable, and write REG00 power-on (0x80) LAST. Earlier
+// the codec was powered on (0x80) mid-sequence before clocks were set, which
+// left it unlocked -> silence.
+static bool es8311_init_output(uint32_t sample_rate) {
+  (void)sample_rate;
+  bool ok = true;
+
+  // --- es8311_open(): slave, use_mclk=true, no_dac_ref=false ---
+  ok &= es8311_w(0x44, 0x08);   // I2C noise immunity
+  ok &= es8311_w(0x44, 0x08);   // written twice for reliability (per driver)
+  ok &= es8311_w(0x01, 0x30);
+  ok &= es8311_w(0x02, 0x00);
+  ok &= es8311_w(0x03, 0x10);
+  ok &= es8311_w(0x16, 0x24);
+  ok &= es8311_w(0x04, 0x10);
+  ok &= es8311_w(0x05, 0x00);
+  ok &= es8311_w(0x0B, 0x00);
+  ok &= es8311_w(0x0C, 0x00);
+  ok &= es8311_w(0x10, 0x1F);
+  ok &= es8311_w(0x11, 0x7F);
+  ok &= es8311_w(0x00, 0x80);   // power up (slave: bit6=0)
+  ok &= es8311_w(0x01, 0x3F);   // KEY: use_mclk clock source = 0x3F (was 0x30)
+  ok &= es8311_w(0x06, 0x00);   // sclk not inverted (clear bit5)
+  ok &= es8311_w(0x13, 0x10);
+  ok &= es8311_w(0x1B, 0x0A);
+  ok &= es8311_w(0x1C, 0x6A);
+  ok &= es8311_w(0x44, 0x58);   // internal reference (ADCL + DACR)
+
+  // --- set_fs(): set_bits(16) + config_fmt(NORMAL) + config_sample(16k) ---
+  ok &= es8311_w(0x09, 0x0C);   // SDPIN: 16-bit, I2S normal
+  ok &= es8311_w(0x0A, 0x0C);   // SDPOUT: 16-bit, I2S normal
+  // coeff {mclk=4.096M, rate=16k}: pre_div1 pre_multi1 adc/dac_div1 fs0 lrck 0/0xff bclk_div4 adc_osr10 dac_osr20
+  ok &= es8311_w(0x02, 0x00);
+  ok &= es8311_w(0x05, 0x00);
+  ok &= es8311_w(0x03, 0x10);
+  ok &= es8311_w(0x04, 0x20);
+  ok &= es8311_w(0x07, 0x00);
+  ok &= es8311_w(0x08, 0xFF);
+  ok &= es8311_w(0x06, 0x03);   // bclk_div=4
+
+  // --- es8311_start() (DAC mode): unmute DAC SDP, enable output path ---
+  ok &= es8311_w(0x00, 0x80);   // slave
+  ok &= es8311_w(0x01, 0x3F);   // KEY: use_mclk again
+  ok &= es8311_w(0x09, 0x0C);   // DAC SDP bit6=0 (unmuted)
+  ok &= es8311_w(0x0A, 0x4C);   // ADC SDP bit6=1 (adc muted, DAC-only)
+  ok &= es8311_w(0x17, 0xBF);
+  ok &= es8311_w(0x0E, 0x02);
+  ok &= es8311_w(0x12, 0x00);
+  ok &= es8311_w(0x14, 0x1A);
+  ok &= es8311_w(0x0D, 0x01);
+  ok &= es8311_w(0x15, 0x40);
+  ok &= es8311_w(0x37, 0x08);
+  ok &= es8311_w(0x45, 0x00);
+
+  // --- unmute DAC (set_mute false: REG31 bits[6:5]=0) + volume ---
+  ok &= es8311_w(0x31, 0x00);   // DAC unmuted
+  ok &= es8311_w(0x32, 0xBF);   // ~0 dB
+
+  return ok;
+}
+
+void audio_begin() {
+  audio_cfg_load();
+  pinMode(PA_EN_PIN, OUTPUT);
+  digitalWrite(PA_EN_PIN, LOW);          // amp off until we play
+  // ES8311's clock manager must see MCLK while its clock registers are written,
+  // so bring up I2S (MCLK on GPIO16) BEFORE configuring the codec. Keeping I2S
+  // running continuously also avoids re-lock glitches on each beep.
+  i2s_tx_begin();
+  delay(50);                             // let MCLK/APLL settle before codec config
+  if (es8311_r(0xFD) < 0 && es8311_r(0x00) < 0) {  // any ACK from 0x18?
+    Serial.println("[audio] ES8311 not found on I2C 0x18");
+    audio_ok = false;
+    return;
+  }
+  audio_ok = es8311_init_output(16000);
+  Serial.printf("[audio] ES8311 init %s\r\n", audio_ok ? "OK" : "FAILED");
+  if (audio_ok) {
+    audio_q = xQueueCreate(4, sizeof(ToneReq));
+    xTaskCreate(audio_task, "audio", 4096, nullptr, 1, nullptr);
+  }
+}
+
+// --- I2S TX (legacy IDF driver, matches ES8311 external-MCLK config above) ---
+#define AUDIO_SR 16000
+static bool i2s_up = false;
+
+static void i2s_tx_begin() {
+  if (i2s_up) return;
+  i2s_config_t cfg = {};
+  // Matches the PROVEN factory firmware (ESP-IDF/i2s_std): 32-bit slots, STEREO,
+  // MSB/left-justified, APLL, MCLK 256x -> BCLK = 32*2*16k = 1.024 MHz = MCLK/4
+  // (ES8311 coeff bclk_div=4). Codec stays ES_I2S_NORMAL (REG09=0x0C), as the
+  // factory does. 16-bit audio rides MSB-justified in the 32-bit slots.
+  cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX);
+  cfg.sample_rate = AUDIO_SR;
+  cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;      // 32-bit slots
+  cfg.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;     // STEREO (2 slots)
+  cfg.communication_format = I2S_COMM_FORMAT_STAND_MSB; // MSB / left-justified
+  cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  cfg.dma_buf_count = 4;
+  cfg.dma_buf_len = 256;
+  cfg.use_apll = true;                                 // clean MCLK (factory uses APLL)
+  cfg.tx_desc_auto_clear = true;
+  cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;            // 256 x fs = 4.096 MHz @ 16kHz
+  if (i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL) != ESP_OK) { Serial.println("[audio] i2s install fail"); return; }
+  i2s_pin_config_t pins = {};
+  pins.mck_io_num = I2S_MCLK_PIN;
+  pins.bck_io_num = I2S_BCLK_PIN;
+  pins.ws_io_num  = I2S_WS_PIN;
+  pins.data_out_num = I2S_DOUT_PIN;
+  pins.data_in_num  = I2S_PIN_NO_CHANGE;
+  i2s_set_pin(I2S_NUM_0, &pins);
+  i2s_up = true;
+}
+
+// --- Square-wave tone generator, blocking, with PA gating + PCM-amplitude volume ---
+#define PA_TAIL_MS 30
+
+static void play_tone(int freq_hz, int ms) {
+  if (!audio_ok || freq_hz <= 0 || ms <= 0) return;
+  i2s_tx_begin();
+  if (!i2s_up) return;
+  digitalWrite(PA_EN_PIN, HIGH);                       // amp on
+  delay(2);                                            // let PA settle (reduce pop)
+
+  int16_t amp = (int16_t)(0x3FFF * (a_volume / 100.0f)); // volume via amplitude
+  const int half = AUDIO_SR / (freq_hz * 2);          // frames per half-period
+  int32_t buf[128 * 2];                                // 128 stereo frames: L,R, 32-bit slots
+  int total = (AUDIO_SR * ms) / 1000;                 // total frames
+  int n = 0, phase = 0; bool high = true;
+  while (n < total) {
+    int f = 0;
+    for (; f < 128 && n < total; f++, n++) {
+      int32_t s = (int32_t)(high ? amp : (int16_t)-amp) << 16;  // 16-bit MSB-justified
+      buf[f * 2] = s; buf[f * 2 + 1] = s;             // same sample to L + R
+      if (--phase <= 0) { high = !high; phase = half; }
+    }
+    size_t wrote = 0;
+    i2s_write(I2S_NUM_0, buf, f * 2 * sizeof(int32_t), &wrote, portMAX_DELAY);
+  }
+  // i2s_write returns once samples are queued to DMA, but the DMA is still
+  // clocking them out. Wait for that buffered tail (dma_buf_count*dma_buf_len
+  // frames) to actually play BEFORE zeroing/muting — otherwise a short tone is
+  // wiped while still in the DMA buffers and nothing reaches the speaker.
+  delay(80);   // ~64ms DMA tail (4 x 256 frames @ 16kHz) + margin
+  i2s_zero_dma_buffer(I2S_NUM_0);
+  delay(PA_TAIL_MS);
+  digitalWrite(PA_EN_PIN, LOW);                        // amp off
+}
+
+struct ToneSpec { int freq; int ms; };
+static const ToneSpec NOTIFY_TONES[] = {
+  { 1200, 150 },  // NOTIFY_BELL
+  {  900, 120 },  // NOTIFY_CONNECT
+  {  400, 200 },  // NOTIFY_ERROR
+};
+
+// --- Non-blocking enqueue with BEL debounce/coalescing ---
+#define BELL_MIN_INTERVAL_MS 150
+static uint32_t last_enqueue_ms = 0;
+
+static void enqueue(int freq, int ms) {
+  if (!a_enabled || !audio_ok || !audio_q) return;
+  uint32_t now = millis();
+  if (now - last_enqueue_ms < BELL_MIN_INTERVAL_MS) return;  // coalesce bursts
+  last_enqueue_ms = now;
+  ToneReq r = { freq, ms };
+  xQueueSend(audio_q, &r, 0);   // timeout 0: never block caller, drop if full
+}
+
+namespace deck {
+  void audio_beep(int f, int ms) { enqueue(f, ms); }
+  void audio_notify(Notify n) {
+    const ToneSpec &t = NOTIFY_TONES[(int)n];
+    enqueue(t.freq, t.ms);
+  }
+  void audio_set_enabled(bool on) { a_enabled = on; audio_cfg_save(); }
+  bool audio_enabled() { return a_enabled; }
+  void audio_set_volume(int pct) { a_volume = pct < 0 ? 0 : (pct > 100 ? 100 : pct); audio_cfg_save(); }
+  int  audio_volume() { return a_volume; }
+  bool audio_available() { return audio_ok; }
+}

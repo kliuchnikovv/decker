@@ -29,6 +29,15 @@
 // Side button Key4 on GPIO18 (active-low, hw pull-up); sleep/wake button.
 #define PIN_WAKE_BTN 18
 
+// Audio (Waveshare RLCD-4.2): ES8311 DAC on shared I2C, I2S TX to speaker via PA.
+#define I2S_MCLK_PIN 16
+#define I2S_BCLK_PIN 9
+#define I2S_WS_PIN   45
+#define I2S_DOUT_PIN 8    // -> ES8311 DAC (speaker)
+#define I2S_DIN_PIN  10   // <- ES7210 (mics); unused in this phase
+#define PA_EN_PIN    46   // amplifier enable, high = on
+#define ES8311_ADDR  0x18
+
 // ---------------------------------------------------------------------------
 // key bindings (verbatim names from the pre-split main.cpp; distinct from the
 // deck::Key enum in the public header, which apps use instead)
@@ -127,6 +136,12 @@ extern bool    sysmon_sb;      // show CPU%+RAM% in the status bar (NVS)
 void sysmon_begin();           // register idle hooks + load the toggle (boot)
 void sysmon_sample();          // recompute cpu_load_pct (call often; self-gated)
 void sysmon_sb_save();
+
+// audio.cpp
+void audio_begin();
+void audio_cfg_load();
+void audio_cfg_save();
+extern bool audio_ok;
 
 // core_main.cpp — power/sleep config + idle tracking (Settings edits these)
 extern uint16_t pwr_light_s;      // idle secs -> light sleep (0 = disabled)
