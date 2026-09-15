@@ -118,7 +118,7 @@ static void shtc3_read()
 void settings_enter() { ss = SS_MAIN; sett_last_sensor_ms = 0; }
 
 // --- Settings top-level menu (SS_MAIN) ---
-// Grouped: Network (WiFi/Tailscale/Bluetooth), Screen, Sound (stub), System
+// Grouped: Network (WiFi/Tailscale/Bluetooth), Screen, Sound, System
 // (Sensors/Battery/Time zone), About.
 static const char *SS_MAIN_ITEMS[]    = { "Network", "Screen", "Sound", "System", "About" };
 static const uint16_t SS_MAIN_ICONS[] = { 0xF0AC,    0xF108,   0xF028,  0xF085,   0xF05A };
@@ -250,6 +250,7 @@ static const char *SS_SCREEN_ITEMS[]    = { "Theme",  "Font",   "Sleep"  };
 static const uint16_t SS_SCREEN_ICONS[] = { 0xF042,   0xF031,   0xF186   };
 static constexpr int SS_SCREEN_N = 3;
 static int screen_sel = 0;
+static int sound_sel = 0;   // SS_SOUND field cursor: 0 = enabled, 1 = volume
 
 static void ss_render_screen()
 {
@@ -276,20 +277,6 @@ static int system_sel = 0;
 static void ss_render_system()
 {
   ss_render_submenu("System", SS_SYSTEM_ITEMS, SS_SYSTEM_ICONS, SS_SYSTEM_N, system_sel);
-}
-
-// --- Sound (SS_SOUND): placeholder for future audio settings (ES8311/ES7210) ---
-static void ss_render_sound()
-{
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Sound");
-  u8g2->drawHLine(0, 54, SCREEN_W);
-  u8g2->setFont(u8g2_font_7x14_tf);
-  u8g2->drawStr(LEFT_PAD, 90, "Coming soon");
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Esc] back");
-  u8g2->sendBuffer();
 }
 
 // --- Theme picker (SS_THEME): live-previews as you move, saves on Enter ---
@@ -409,6 +396,34 @@ static void ss_render_battery()
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
                 "[<]/[>] calib  [Enter] save  [Esc] cancel");
+  u8g2->sendBuffer();
+}
+
+// --- Sound (SS_SOUND) ---
+static void ss_render_sound()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Sound");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  auto row = [&](int ry, bool sel, const char *label, const char *val) {
+    if (sel) { u8g2->drawBox(0, ry - 16, SCREEN_W, 22); u8g2->setDrawColor(0); }
+    u8g2->setFont(u8g2_font_7x14_tf);
+    u8g2->drawStr(LEFT_PAD + 6, ry, label);
+    u8g2->drawStr(SCREEN_W - 6 - u8g2->getStrWidth(val), ry, val);
+    if (sel) u8g2->setDrawColor(1);
+  };
+  char vb[16];
+  row(90, sound_sel == 0, "Enabled", audio_enabled() ? "on" : "off");
+  snprintf(vb, sizeof(vb), "%d%%", audio_volume());
+  row(120, sound_sel == 1, "Volume", vb);
+
+  u8g2->setFont(u8g2_font_6x13_tf);
+  if (!audio_available())
+    u8g2->drawStr(LEFT_PAD, 160, "codec: not detected");
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
+                "[up/dn] field [<]/[>] change [Enter] test [Esc] back");
   u8g2->sendBuffer();
 }
 
@@ -755,9 +770,10 @@ bool settings_key(uint8_t k)
         switch (main_sel) {
           case 0: network_sel = 0; ss = SS_NETWORK; return true;
           case 1: screen_sel = 0;  ss = SS_SCREEN;  return true;
-          case 2:                  ss = SS_SOUND;   return true; // stub for future audio
+          case 2: sound_sel = 0;   ss = SS_SOUND;   return true;
           case 3: system_sel = 0;  ss = SS_SYSTEM;  return true;
           case 4:                  ss = SS_MAIN;    return true; // "About" placeholder
+
         }
       }
       return false;                              // Esc → launcher
@@ -783,9 +799,6 @@ bool settings_key(uint8_t k)
           case 2: ss = SS_TZ;      return true;
         }
       }
-      if (k == CK_ESC) { ss = SS_MAIN; }
-      return true;
-    case SS_SOUND:
       if (k == CK_ESC) { ss = SS_MAIN; }
       return true;
     case SS_SCREEN:
@@ -830,6 +843,17 @@ bool settings_key(uint8_t k)
       if (k == CK_ESC)    { pwr_cfg_load(); ss = SS_SCREEN; }
       return true;
     }
+    case SS_SOUND:
+      if (k == KEY_UP || k == KEY_DOWN) { sound_sel ^= 1; return true; }
+      if (sound_sel == 0) {                       // Enabled toggle
+        if (k == KEY_LEFT || k == KEY_RIGHT) { audio_set_enabled(!audio_enabled()); return true; }
+      } else {                                    // Volume +/- 10
+        if (k == KEY_LEFT)  { audio_set_volume(audio_volume() - 10); return true; }
+        if (k == KEY_RIGHT) { audio_set_volume(audio_volume() + 10); return true; }
+      }
+      if (k == KEY_ENTER || k == 0x09) { audio_notify(NOTIFY_BELL); return true; }  // Enter/Tab = test beep
+      if (k == CK_ESC) { ss = SS_MAIN; return true; }
+      return true;
     case SS_TZ:
       if (k == KEY_UP   && tz_sel > 0)        tz_sel--;
       if (k == KEY_DOWN && tz_sel < TZ_N - 1) tz_sel++;
