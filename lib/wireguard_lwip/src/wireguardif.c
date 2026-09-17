@@ -986,6 +986,11 @@ void wireguardif_shutdown(struct netif *netif) {
 	// Cancel the periodic timer BEFORE freeing any resources
 	// This prevents use-after-free in wireguardif_tmr callback
 	sys_untimeout(wireguardif_tmr, device);
+
+	// Free the device struct allocated in wireguardif_init (mem_calloc). Without
+	// this it leaks on every VPN stop, draining internal RAM across toggles.
+	netif->state = NULL;
+	mem_free(device);
 }
 
 err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port) {

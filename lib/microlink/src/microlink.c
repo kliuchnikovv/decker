@@ -7,6 +7,7 @@
  */
 
 #include "microlink_internal.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -151,11 +152,37 @@ esp_err_t microlink_factory_reset(void) {
  * Public API
  * ========================================================================== */
 
+/* ============================================================================
+ * esp-sha handshake serialization (process-global, see microlink.h)
+ * ========================================================================== */
+static SemaphoreHandle_t s_crypto_hs_lock = NULL;
+
+static void crypto_hs_lock_ensure(void) {
+    /* Lazy one-time create so SSH-to-a-LAN-host (microlink never init'd) still
+     * works. FreeRTOS scheduler is single-core-safe for this check at task
+     * level; guard the create in a critical section against a rare race. */
+    if (s_crypto_hs_lock) return;
+    static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    portENTER_CRITICAL(&mux);
+    if (!s_crypto_hs_lock) s_crypto_hs_lock = xSemaphoreCreateMutex();
+    portEXIT_CRITICAL(&mux);
+}
+
+void microlink_crypto_handshake_lock(void) {
+    crypto_hs_lock_ensure();
+    if (s_crypto_hs_lock) xSemaphoreTake(s_crypto_hs_lock, portMAX_DELAY);
+}
+
+void microlink_crypto_handshake_unlock(void) {
+    if (s_crypto_hs_lock) xSemaphoreGive(s_crypto_hs_lock);
+}
+
 microlink_t *microlink_init(const microlink_config_t *config) {
     if (!config || !config->auth_key) {
         ESP_LOGE(TAG, "Invalid config: auth_key required");
         return NULL;
     }
+    crypto_hs_lock_ensure();
 
     /* Route cJSON to PSRAM */
     cJSON_Hooks hooks = {

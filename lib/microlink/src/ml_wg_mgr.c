@@ -1331,6 +1331,22 @@ esp_err_t ml_wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
     err_t is_up = wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index, NULL, NULL);
     if (is_up == ERR_OK) return ESP_OK;
 
+    /* Region-aware DERP: point our single DERP connection at THIS peer's home
+     * region before relaying its handshake. One connection at a time, so a
+     * region switch tears down + rebuilds TLS (via ML_EVT_DERP_RECONNECT). The
+     * relayed init just below may hit the old server and be dropped; the
+     * tcp_connect wait loop re-triggers every 5s, landing after the reconnect. */
+    uint16_t home_reg = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;
+    uint16_t want_reg = p->derp_region ? p->derp_region : home_reg;
+    uint16_t cur_reg  = ml->derp.connected      ? ml->derp_connected_region
+                      : ml->derp_target_region  ? ml->derp_target_region
+                                                : home_reg;   // default target == home
+    if (want_reg != cur_reg) {
+        ml->derp_target_region = want_reg;
+        xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
+        ESP_LOGI(TAG, "DERP region switch %d -> %d for peer %s", cur_reg, want_reg, p->hostname);
+    }
+
     /* Path 1: DERP (reliable fallback) */
     wireguardif_connect_derp(netif, (u8_t)p->wg_peer_index);
     ESP_LOGI(TAG, "WG handshake triggered (DERP) to %s", p->hostname);

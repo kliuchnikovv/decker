@@ -415,6 +415,13 @@ struct microlink_s {
     ml_derp_region_t derp_regions[ML_MAX_DERP_REGIONS];
     uint8_t derp_region_count;
     uint16_t derp_home_region;      /* Our PreferredDERP region */
+    /* Region-aware relay: connect DERP to the region of the peer we currently
+     * need to relay to, not always our home region. Single connection at a time
+     * (memory), so switching regions tears down + reconnects. target is written
+     * by the wg_mgr task, connected by the derp task; both are aligned scalars
+     * (atomic on Xtensa) — no lock, matching the rest of this struct. 0 = home. */
+    uint16_t derp_target_region;    /* region the derp task should connect to */
+    uint16_t derp_connected_region; /* region the live connection actually used */
 
     /* Key expiry (parsed from MapResponse self-node) */
     int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */

@@ -630,6 +630,12 @@ void ml_derp_tx_task(void *arg) {
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 
+    /* Free the mbedTLS context + DERP socket before the task dies. Without this,
+     * a VPN toggle (stop -> destroy) leaks the ~16-32KB mbedTLS SSL record
+     * buffers on every OFF; the next ON then can't allocate them from the
+     * shrunken internal heap ("esp-sha: Failed to allocate buf memory"). */
+    ml_derp_disconnect(ml);
+
     ESP_LOGI(TAG, "DERP I/O task exiting");
     vTaskDelete(NULL);
 }
@@ -646,30 +652,41 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     const char *derp_host = ML_DERP_HOST;
     int derp_port = ML_DERP_PORT;
 
-    if (ml->derp_region_count > 0 && ml->derp_home_region > 0) {
-        for (int i = 0; i < ml->derp_region_count; i++) {
-            if (ml->derp_regions[i].region_id == ml->derp_home_region) {
-                /* Always use the first non-stun-only node (preferred node).
-                 * This ensures we connect to the same node as most peers. */
-                for (int attempt = 0; attempt < ml->derp_regions[i].node_count; attempt++) {
-                    if (!ml->derp_regions[i].nodes[attempt].stun_only &&
-                        ml->derp_regions[i].nodes[attempt].hostname[0]) {
-                        derp_host = ml->derp_regions[i].nodes[attempt].hostname;
-                        if (ml->derp_regions[i].nodes[attempt].derp_port > 0) {
-                            derp_port = ml->derp_regions[i].nodes[attempt].derp_port;
-                        }
+    /* Region-aware: connect to the region of the peer we need to relay to
+     * (derp_target_region), falling back to our home region, then to the
+     * compile-time default. Only which SERVER we connect to changes; the relay
+     * frame is addressed by node public key, so the send path is untouched. */
+    uint16_t home_reg = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;
+    uint16_t target   = ml->derp_target_region ? ml->derp_target_region : home_reg;
+    uint16_t region_used = target;
+
+    if (ml->derp_region_count > 0) {
+        uint16_t want[2] = { target, home_reg };   // try peer region, then home
+        bool found = false;
+        for (int w = 0; w < 2 && !found; w++) {
+            if (want[w] == 0) continue;
+            for (int i = 0; i < ml->derp_region_count && !found; i++) {
+                if (ml->derp_regions[i].region_id != want[w]) continue;
+                /* First non-stun-only node = the preferred relay node. */
+                for (int a = 0; a < ml->derp_regions[i].node_count; a++) {
+                    if (!ml->derp_regions[i].nodes[a].stun_only &&
+                        ml->derp_regions[i].nodes[a].hostname[0]) {
+                        derp_host = ml->derp_regions[i].nodes[a].hostname;
+                        if (ml->derp_regions[i].nodes[a].derp_port > 0)
+                            derp_port = ml->derp_regions[i].nodes[a].derp_port;
+                        region_used = want[w];
+                        found = true;
                         break;
                     }
                 }
-                break;
             }
         }
     }
 
     int64_t t_derp_start = esp_timer_get_time();
 
-    ESP_LOGI(TAG, "Connecting to DERP %s:%d (region %d)",
-             derp_host, derp_port, ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION);
+    ESP_LOGI(TAG, "Connecting to DERP %s:%d (region %d; target %d home %d)",
+             derp_host, derp_port, region_used, target, home_reg);
 
     /* DNS resolve — accept IPv4 or IPv6 (carrier may be IPv6-only) */
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
@@ -735,7 +752,11 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     mbedtls_ssl_set_bio(&ml->derp.ssl, &ml->derp.sockfd,
                          ml_derp_bio_send, NULL, ml_derp_bio_recv_timeout);
 
-    /* TLS handshake - socket has 10s SO_RCVTIMEO from connect phase. */
+    /* TLS handshake - socket has 10s SO_RCVTIMEO from connect phase.
+     * Serialize against a concurrent mosh SSH handshake: both hammer the single
+     * hardware SHA + its DMA scratch buffer, and the second esp-sha alloc fails
+     * when BLE is also up. Hold the lock ONLY across the handshake loop. */
+    microlink_crypto_handshake_lock();
     int ret;
     while ((ret = mbedtls_ssl_handshake(&ml->derp.ssl)) != 0) {
         if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
@@ -744,10 +765,19 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
         char err_buf[128];
         mbedtls_strerror(ret, err_buf, sizeof(err_buf));
         ESP_LOGE(TAG, "TLS handshake failed: %s", err_buf);
+        microlink_crypto_handshake_unlock();   // MUST release on the failure path too
+        /* Free the contexts set up above — otherwise every failed DERP attempt
+         * leaks a full mbedTLS context (ssl record buffers, config, drbg,
+         * entropy) from internal DRAM, starving later crypto allocations. */
+        mbedtls_ssl_free(&ml->derp.ssl);
+        mbedtls_ssl_config_free(&ml->derp.ssl_conf);
+        mbedtls_ctr_drbg_free(&ml->derp.ctr_drbg);
+        mbedtls_entropy_free(&ml->derp.entropy);
         ml_close_sock(sock);
         ml->derp.sockfd = -1;
         return ESP_FAIL;
     }
+    microlink_crypto_handshake_unlock();
 
     int64_t t_derp_tls = esp_timer_get_time();
     ESP_LOGI(TAG, "[TIMING] DERP TLS handshake: %lld ms", (t_derp_tls - t_derp_tcp) / 1000);
@@ -1007,6 +1037,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     }
 
     ml->derp.connected = true;
+    ml->derp_connected_region = region_used;   // so wg_mgr knows if a switch is needed
     ml->derp.last_recv_ms = ml_get_time_ms();
     xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECTED);
 
@@ -1023,6 +1054,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
 
 void ml_derp_disconnect(microlink_t *ml) {
     ml->derp.connected = false;
+    ml->derp_connected_region = 0;   // next relay request re-evaluates the region
     xEventGroupClearBits(ml->events, ML_EVT_DERP_CONNECTED);
 
     if (ml->derp.sockfd >= 0) {

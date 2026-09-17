@@ -186,6 +186,18 @@ void microlink_set_peer_callback(microlink_t *ml, microlink_peer_cb_t cb, void *
 void microlink_set_data_callback(microlink_t *ml, microlink_data_cb_t cb, void *user_data);
 
 /**
+ * @brief Serialize esp-sha-heavy TLS/SSH handshakes.
+ *
+ * The ESP32-S3 has one hardware SHA accelerator; a DERP TLS handshake and a
+ * concurrent SSH (mosh bootstrap) handshake each allocate a DMA scratch buffer,
+ * and the second alloc fails ("esp-sha: Failed to allocate buf memory") when
+ * BLE is also up. This process-global mutex lets each handshake run alone.
+ * No-op (safe) if microlink was never initialized (e.g. SSH to a LAN host).
+ */
+void microlink_crypto_handshake_lock(void);
+void microlink_crypto_handshake_unlock(void);
+
+/**
  * @brief Convert VPN IP to string
  */
 void microlink_ip_to_str(uint32_t ip, char *buf);

@@ -68,6 +68,12 @@ namespace deck {
   bool   vpn_is_up();                    // connected to the tailnet right now
   bool   vpn_is_tailnet_ip(uint32_t ip); // ip in 100.64.0.0/10 (host byte order)
 
+  // Serialize an esp-sha-heavy SSH/TLS handshake against the DERP TLS handshake
+  // (one hardware SHA; concurrent handshakes exhaust its DMA scratch). Wrap the
+  // handshake phase only. Safe/no-op when the VPN was never started.
+  void   crypto_handshake_lock();
+  void   crypto_handshake_unlock();
+
   // ---- NVS — each app opens its own namespace ----
   Preferences nvs_open(const char *ns, bool readonly);
 
