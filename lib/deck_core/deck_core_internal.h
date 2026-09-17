@@ -87,6 +87,7 @@ void wifi_persist();
 void wifi_load_all();
 void wifi_add_or_update(const String &ssid, const String &pass);
 void wifi_remove(int index);
+void wifi_serial_exec(const String &line);   // USB-serial provisioning
 int  wifi_known_index(const String &ssid);
 void wifi_rebuild_multi();
 

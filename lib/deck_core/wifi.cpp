@@ -81,6 +81,57 @@ void wifi_rebuild_multi()
   wifi_multi_dirty = false;
 }
 
+// --- USB-serial provisioning: "wifi set ssid=.. pass=.." | list | show | clear
+// Mirrors ts_serial_exec so a freshly-erased deck can be reconfigured from the
+// Mac instead of typing on the CardKB. pass= runs to end-of-line (passwords may
+// contain spaces/'='), so it MUST come last; ssid= ends at " pass=" when present.
+void wifi_serial_exec(const String &line)
+{
+  if (!line.startsWith("wifi")) return;
+  String rest = line.substring(4); rest.trim();
+
+  if (rest == "list") {
+    Serial.printf("[wifi] %d known:\r\n", known_count);
+    for (int i = 0; i < known_count; i++)
+      Serial.printf("[wifi]  %d: %s\r\n", i, known[i].ssid.c_str());
+    return;
+  }
+  if (rest == "show") {
+    Serial.printf("[wifi] connected=%d ssid=%s rssi=%d ip=%s\r\n",
+      WiFi.status() == WL_CONNECTED, WiFi.SSID().c_str(), (int)WiFi.RSSI(),
+      WiFi.localIP().toString().c_str());
+    return;
+  }
+  if (rest == "clear") {
+    known_count = 0; wifi_persist(); wifi_rebuild_multi();
+    Serial.println("[wifi] cleared"); return;
+  }
+  if (rest.startsWith("set")) {
+    String kv = rest.substring(3); kv.trim();
+    int si = kv.indexOf("ssid=");
+    int pi = kv.indexOf("pass=");
+    if (si < 0 || pi < 0) { Serial.println("[wifi] need ssid= and pass="); return; }
+    // ssid runs from after "ssid=" up to " pass=" (pass is last, to end-of-line).
+    String ssid, pass;
+    if (si < pi) {
+      ssid = kv.substring(si + 5, pi); ssid.trim();
+      pass = kv.substring(pi + 5);
+    } else {                                   // pass= appeared first — ssid is last
+      pass = kv.substring(pi + 5, si); pass.trim();
+      ssid = kv.substring(si + 5);
+    }
+    if (!ssid.length()) { Serial.println("[wifi] empty ssid"); return; }
+    wifi_add_or_update(ssid, pass);
+    wifi_persist();
+    wifi_rebuild_multi();
+    wifi_multi.run();                          // try to associate right away
+    Serial.printf("[wifi] saved '%s' (%d known); connecting...\r\n",
+                  ssid.c_str(), known_count);
+    return;
+  }
+  Serial.println("[wifi] cmds: set ssid= pass= | list | show | clear");
+}
+
 namespace deck {
   bool wifi_connected() { return WiFi.status() == WL_CONNECTED; }
   int  wifi_rssi()      { return WiFi.RSSI(); }

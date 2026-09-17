@@ -116,6 +116,10 @@ void deck_setup()
   theme_load();  // applies saved light/dark panel inversion
   term_font_load();
   bt_cfg_load();
+  bt_ble_start();   // honour the persisted master toggle at boot: bring the BLE
+                    // radio up (and the status-bar glyph with it) when BT is
+                    // enabled, instead of only on the first Settings/app visit.
+                    // No-op when the toggle is off (bt_ble_start checks it).
   ts_cfg_load();
   libssh_begin();
   Serial.printf("[boot] %d saved wifi network(s)\r\n", known_count);

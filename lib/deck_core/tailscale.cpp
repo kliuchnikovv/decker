@@ -62,6 +62,16 @@ void ts_ensure()
   cfg.auth_key     = ts_authkey.c_str();
   cfg.device_name  = ts_devname.length() ? ts_devname.c_str()
                                          : microlink_default_device_name();
+  // DERP off: its mbedTLS/TLS handshake allocates from internal DRAM (mbedTLS is
+  // config-locked to internal in this Arduino SDK), and with BLE up at boot that
+  // allocation fails ("esp-sha: Failed to allocate buf memory"), starving the
+  // whole VPN control plane. LAN/direct peers don't need DERP; cross-region DERP
+  // relay isn't implemented yet anyway, so this drops nothing that works today.
+  // TODO: bring DERP up lazily (on-demand, when a peer has no direct path).
+  // DERP on: relays the WG handshake to peers with no direct path. Its TLS
+  // handshake is serialized against the mosh SSH handshake (deck::crypto_*),
+  // and it connects to the target peer's home region (region-aware), so it
+  // coexists with BLE and mosh without the earlier esp-sha OOM.
   cfg.enable_derp  = true;
   cfg.enable_stun  = true;
   cfg.enable_disco = true;
@@ -93,6 +103,8 @@ namespace deck {
     if (!s) return -1;
     return microlink_tcp_detach_fd(s);   // frees wrapper, keeps fd open
   }
+  void crypto_handshake_lock()   { microlink_crypto_handshake_lock(); }
+  void crypto_handshake_unlock() { microlink_crypto_handshake_unlock(); }
 }
 
 // For the Settings screen.
@@ -166,7 +178,7 @@ void ts_serial_poll()
   while (Serial.available()) {
     char c = (char)Serial.read();
     if (c == '\r') continue;
-    if (c == '\n') { if (line.length()) { ts_serial_exec(line); line = ""; } continue; }
+    if (c == '\n') { if (line.length()) { ts_serial_exec(line); wifi_serial_exec(line); line = ""; } continue; }
     line += c;
     if (line.length() > 400) line = "";
   }
