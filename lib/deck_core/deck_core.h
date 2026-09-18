@@ -46,6 +46,11 @@ namespace deck {
   // app can reflow its grid without core calling into an app symbol directly.
   void set_term_font_cb(void (*cb)());
 
+  // Dim/grey text dither density (Settings -> Screen -> Dim level). Terminal
+  // renderers thin "dim" cells by erasing 1 pixel in N. Returns N; 0 = off
+  // (dim text drawn solid). Read per-frame — no callback needed.
+  int term_dim_shade();
+
   // ---- keyboard ----
   enum Key : uint8_t { K_ENTER=0x0D, K_BKSP=0x08, K_ESC=0x1B,
                        K_LEFT=0xB4, K_UP=0xB5, K_DOWN=0xB6, K_RIGHT=0xB7, K_TAB=0x09 };

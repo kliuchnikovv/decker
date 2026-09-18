@@ -157,6 +157,7 @@ bool deck_settings_busy();
 void tz_load();
 void tz_apply(int idx);
 void theme_load();   // reads saved theme from NVS and applies it (called at boot)
+void dim_load();     // reads saved dim/grey dither level from NVS (called at boot)
 
 // launcher.cpp
 std::vector<App*> &deck_app_list();

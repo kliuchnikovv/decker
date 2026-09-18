@@ -115,6 +115,7 @@ void deck_setup()
   tz_load();     // also applies the loaded time zone (tz_sel is settings.cpp-private)
   theme_load();  // applies saved light/dark panel inversion
   term_font_load();
+  dim_load();    // grey/dim dither density for terminal renderers
   bt_cfg_load();
   bt_ble_start();   // honour the persisted master toggle at boot: bring the BLE
                     // radio up (and the status-bar glyph with it) when BT is

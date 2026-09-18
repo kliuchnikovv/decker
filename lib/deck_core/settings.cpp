@@ -6,7 +6,7 @@
 
 using namespace deck;   // u8g2, SCREEN_W/H, COL_W, ROW_H, LEFT_PAD, STATUS_H, draw_status_bar, TermFont
 
-enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_BATTERY, SS_SCREEN, SS_SLEEP, SS_TZ, SS_FONT, SS_THEME, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME, SS_TS_KEY, SS_NETWORK, SS_SYSTEM, SS_SOUND };
+enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_BATTERY, SS_SCREEN, SS_SLEEP, SS_TZ, SS_FONT, SS_THEME, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME, SS_TS_KEY, SS_NETWORK, SS_SYSTEM, SS_SOUND, SS_DIM };
 
 // --- time zone catalogue ---
 struct TzEntry { const char *name; int offset_s; };
@@ -75,6 +75,30 @@ static void theme_save()
   prefs.putBool("theme", theme_dark);
   prefs.end();
 }
+
+// --- dim/grey dither density (Screen -> Dim level) ---
+// Terminal renderers thin a "dim" cell by erasing 1 pixel in N. 0 = off (solid).
+// Valid N range is 2 (heaviest, ~50%) .. 8 (lightest, ~12%); 0 is the extra
+// "off" step below 2. Default 5 (~20%).
+static int dim_n = 5;
+static int dim_saved = 5;   // value on entering SS_DIM, restored on Esc
+
+void dim_load()
+{
+  Preferences prefs;
+  prefs.begin("settings", true);
+  dim_n = prefs.getInt("dim", 5);
+  prefs.end();
+  if (dim_n != 0 && (dim_n < 2 || dim_n > 8)) dim_n = 5;
+}
+static void dim_save()
+{
+  Preferences prefs;
+  prefs.begin("settings", false);
+  prefs.putInt("dim", dim_n);
+  prefs.end();
+}
+namespace deck { int term_dim_shade() { return dim_n; } }
 
 static SettState ss = SS_MAIN;
 
@@ -246,15 +270,49 @@ static void ss_render_submenu(const char *title, const char *const *items,
 }
 
 // --- Screen submenu (SS_SCREEN): display-surface settings ---
-static const char *SS_SCREEN_ITEMS[]    = { "Theme",  "Font",   "Sleep"  };
-static const uint16_t SS_SCREEN_ICONS[] = { 0xF042,   0xF031,   0xF186   };
-static constexpr int SS_SCREEN_N = 3;
+static const char *SS_SCREEN_ITEMS[]    = { "Theme",  "Font",   "Sleep",  "Dim level" };
+static const uint16_t SS_SCREEN_ICONS[] = { 0xF042,   0xF031,   0xF186,   0xF042      };
+static constexpr int SS_SCREEN_N = 4;
 static int screen_sel = 0;
 static int sound_sel = 0;   // SS_SOUND field cursor: 0 = enabled, 1 = volume
 
 static void ss_render_screen()
 {
   ss_render_submenu("Screen", SS_SCREEN_ITEMS, SS_SCREEN_ICONS, SS_SCREEN_N, screen_sel);
+}
+
+// --- Dim level (SS_DIM): dither density for grey/dim terminal text ---
+// Left/Right slide dim_n; a sample line previews the effect live.
+static void ss_render_dim()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "Dim level");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  char buf[40];
+  if (dim_n == 0) snprintf(buf, sizeof(buf), "Off (grey shown solid)");
+  else            snprintf(buf, sizeof(buf), "1 / %d   (~%d%%)", dim_n, 100 / dim_n);
+  u8g2->drawStr(LEFT_PAD, 82, buf);
+
+  // Live sample: solid line, then the same text dithered at the current level.
+  u8g2->setFont(u8g2_font_profont15_tf);
+  u8g2->drawStr(LEFT_PAD, 116, "normal  abcxyz git checkout");
+  int sy = 140;
+  u8g2->drawStr(LEFT_PAD, sy, "dim     abcxyz git checkout");
+  if (dim_n >= 2) {                       // punch the dither over the sample's dim row
+    int top = sy - 12, w = SCREEN_W - LEFT_PAD;
+    u8g2->setDrawColor(0);
+    for (int yy = top; yy < sy + 2; yy++)
+      for (int xx = LEFT_PAD; xx < LEFT_PAD + w; xx++)
+        if ((xx + yy) % dim_n == 0) u8g2->drawPixel(xx, yy);
+    u8g2->setDrawColor(1);
+  }
+
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[<>] level  [Enter] save  [Esc] cancel");
+  u8g2->sendBuffer();
 }
 
 // --- Network submenu (SS_NETWORK): WiFi / Tailscale / Bluetooth ---
@@ -809,9 +867,18 @@ bool settings_key(uint8_t k)
           case 0: theme_saved = theme_dark; ss = SS_THEME; return true;
           case 1:                           ss = SS_FONT;  return true;
           case 2: sleep_sel = 0;            ss = SS_SLEEP; return true;
+          case 3: dim_saved = dim_n;        ss = SS_DIM;   return true;
         }
       }
       if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_DIM:
+      // Left = denser (down to 2 = ~50%), Right = lighter (up to 8), one more Left
+      // past 2 turns it Off. Enter saves, Esc reverts. Live preview in ss_render_dim.
+      if (k == KEY_LEFT)  { if (dim_n == 0) dim_n = 2; else if (dim_n > 2) dim_n--; else dim_n = 0; }
+      if (k == KEY_RIGHT) { if (dim_n == 0) dim_n = 2; else if (dim_n < 8) dim_n++; }
+      if (k == KEY_ENTER) { dim_save(); ss = SS_SCREEN; }
+      if (k == CK_ESC)    { dim_n = dim_saved; ss = SS_SCREEN; }
       return true;
     case SS_THEME:
       // Up = Dark (top row), Down = Light — apply live so it previews instantly.
@@ -1070,6 +1137,7 @@ void settings_render()
     case SS_SENSORS: ss_render_sensors(); break;
     case SS_BATTERY: ss_render_battery(); break;
     case SS_SLEEP:   ss_render_sleep();   break;
+    case SS_DIM:     ss_render_dim();     break;
     case SS_TZ:      ss_render_tz();      break;
     case SS_FONT:    ss_render_font();    break;
     case SS_WIFI:    ss_render_wifi();    break;
