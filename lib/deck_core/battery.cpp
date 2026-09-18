@@ -68,13 +68,21 @@ void battery_sample()
   bat_mv = (bat_mv == 0) ? vb : (bat_mv * 4 + vb) / 5;   // EMA smoothing
   bat_pct = voltage_to_pct(bat_mv);
 
-  // Charging heuristic: sustained upward trend over ~30s, or near the CV plateau.
-  int oldest = bat_hist[bat_hist_i];                 // slot about to be overwritten
+  // Charging heuristic (no STAT GPIO, so best-effort from the voltage trend).
+  // A full/idle battery hovering near 4.1-4.2V used to trip a "charging" flag
+  // (the old `bat_mv >= 4180` clause) and, on ADC noise, a weak rising trend —
+  // which made the status-bar icon animate/blink while UNPLUGGED. Now we require
+  // a strong, sustained rise to *arm* charging and a clear fall to *clear* it
+  // (hysteresis), and we dropped the "full == charging" clause entirely.
+  int oldest = bat_hist[bat_hist_i];                 // slot about to be overwritten (~30s ago)
   bat_hist[bat_hist_i] = bat_mv;
   bat_hist_i = (bat_hist_i + 1) % 10;
   if (bat_hist_n < 10) bat_hist_n++;
-  bool rising = (bat_hist_n >= 4) && (bat_mv - oldest > 15);
-  bat_charging = rising || (bat_mv >= 4180);
+  if (bat_hist_n >= 6) {
+    int trend = bat_mv - oldest;                     // mV over the window
+    if (!bat_charging && trend > 25)  bat_charging = true;   // clear, sustained climb
+    else if (bat_charging && trend < 5) bat_charging = false; // stopped climbing -> unplugged/full
+  }
 }
 
 void battery_begin()

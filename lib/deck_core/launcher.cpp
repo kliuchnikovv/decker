@@ -28,13 +28,15 @@ void launcher_render()
   u8g2->setFont(u8g2_font_logisoso28_tr);
   {
     const char *title = "Decker";
-    int tw = u8g2->getStrWidth(title);
-    // Zone between status bar (y=18) and divider — center vertically & horizontally.
+    // Title left-aligned; the mascot sits in the right of the header zone.
     int zone_top = 18, zone_bot = 62;
     int ascent = u8g2->getAscent();
     int baseline = (zone_top + zone_bot + ascent) / 2;
-    u8g2->drawStr((SCREEN_W - tw) / 2, baseline, title);
+    u8g2->drawStr(LEFT_PAD + 6, baseline, title);
   }
+  // Animated mascot in the right of the header zone (status bar ends at 18,
+  // divider at 64 — the cat's 44px body sits between them).
+  deck::draw_mascot(SCREEN_W - deck::MASCOT_W - 12, 19);
   u8g2->drawHLine(0, 64, SCREEN_W);
   int y = 96;
   int row_h = 44;

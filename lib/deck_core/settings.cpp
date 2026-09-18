@@ -6,7 +6,7 @@
 
 using namespace deck;   // u8g2, SCREEN_W/H, COL_W, ROW_H, LEFT_PAD, STATUS_H, draw_status_bar, TermFont
 
-enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_BATTERY, SS_SCREEN, SS_SLEEP, SS_TZ, SS_FONT, SS_THEME, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME, SS_TS_KEY, SS_NETWORK, SS_SYSTEM, SS_SOUND, SS_DIM };
+enum SettState { SS_MAIN, SS_WIFI, SS_VPN, SS_SENSORS, SS_BATTERY, SS_SCREEN, SS_SLEEP, SS_TZ, SS_FONT, SS_THEME, SS_SCAN, SS_PICK, SS_PASS, SS_CONNECT, SS_RESULT, SS_KNOWN, SS_BT, SS_BT_NAME, SS_TS_KEY, SS_NETWORK, SS_SYSTEM, SS_SOUND, SS_DIM, SS_ABOUT };
 
 // --- time zone catalogue ---
 struct TzEntry { const char *name; int offset_s; };
@@ -148,6 +148,7 @@ static const char *SS_MAIN_ITEMS[]    = { "Network", "Screen", "Sound", "System"
 static const uint16_t SS_MAIN_ICONS[] = { 0xF0AC,    0xF108,   0xF028,  0xF085,   0xF05A };
 static constexpr int SS_MAIN_N = 5;
 static int main_sel = 0;
+static int about_scroll = 0;   // SS_ABOUT vertical scroll (rows)
 static int sleep_sel = 0;   // SS_SLEEP field cursor: 0 = light timeout, 1 = deep timeout
 
 // Draw a menu row: optional icon + label; invert-selected background.
@@ -158,7 +159,9 @@ static void draw_menu_row(int y, int row_h, bool sel, uint16_t icon, const char 
     u8g2->drawBox(0, y - (row_h - 6), SCREEN_W, row_h);
     u8g2->setDrawColor(0);
   }
-  if (icon) {
+  if (icon == ICON_VPN_SHIELD) {
+    draw_vpn_shield(LEFT_PAD + 2, y - 16, false);   // outline shield in the icon slot
+  } else if (icon) {
     u8g2->setFont(u8g2_font_nerd15_tf);
     u8g2->drawGlyph(LEFT_PAD, y - 2, icon);
   }
@@ -317,7 +320,7 @@ static void ss_render_dim()
 
 // --- Network submenu (SS_NETWORK): WiFi / Tailscale / Bluetooth ---
 static const char *SS_NETWORK_ITEMS[]    = { "WiFi",  "Tailscale", "Bluetooth" };
-static const uint16_t SS_NETWORK_ICONS[] = { 0xF1EB,  0xF023,      0xF293      };
+static const uint16_t SS_NETWORK_ICONS[] = { 0xF1EB,  ICON_VPN_SHIELD, 0xF293   };
 static constexpr int SS_NETWORK_N = 3;
 static int network_sel = 0;
 
@@ -830,7 +833,7 @@ bool settings_key(uint8_t k)
           case 1: screen_sel = 0;  ss = SS_SCREEN;  return true;
           case 2: sound_sel = 0;   ss = SS_SOUND;   return true;
           case 3: system_sel = 0;  ss = SS_SYSTEM;  return true;
-          case 4:                  ss = SS_MAIN;    return true; // "About" placeholder
+          case 4: about_scroll = 0; ss = SS_ABOUT;  return true;
 
         }
       }
@@ -846,6 +849,11 @@ bool settings_key(uint8_t k)
         }
       }
       if (k == CK_ESC) { ss = SS_MAIN; }
+      return true;
+    case SS_ABOUT:
+      if (k == KEY_UP)   { if (about_scroll > 0) about_scroll--; return true; }
+      if (k == KEY_DOWN) { about_scroll++; return true; }   // clamped in the renderer
+      if (k == CK_ESC)   { ss = SS_MAIN; }
       return true;
     case SS_SYSTEM:
       if (k == KEY_UP)   { system_sel = (system_sel - 1 + SS_SYSTEM_N) % SS_SYSTEM_N; return true; }
@@ -1086,11 +1094,56 @@ static void ss_render_vpn()
   u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 10;
 
   u8g2->drawHLine(0, y - 8, SCREEN_W);
-  draw_menu_row(y + 14, 24, true, 0xF023,
+  draw_menu_row(y + 14, 24, true, ICON_VPN_SHIELD,
                 ts_is_enabled() ? "Turn Tailscale off" : "Turn Tailscale on");
 
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] toggle  [e] auth key  [Esc] back");
+  u8g2->sendBuffer();
+}
+
+// --- About (SS_ABOUT): device identity, build, live stats + a small mascot ---
+static void ss_render_about()
+{
+  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(LEFT_PAD, 46, "About");
+  u8g2->drawHLine(0, 54, SCREEN_W);
+
+  // Small mascot in the header, top-right.
+  deck::draw_mascot(SCREEN_W - deck::MASCOT_W - 8, 20);
+
+  // Build the info lines once per frame (cheap; live values want the refresh).
+  char lines[16][40];
+  int n = 0;
+  snprintf(lines[n++], 40, "Decker pocket SSH deck");
+  snprintf(lines[n++], 40, "Build: %s", __DATE__);
+  snprintf(lines[n++], 40, "       %s", __TIME__);
+  snprintf(lines[n++], 40, "MCU:   %s", ESP.getChipModel());
+  snprintf(lines[n++], 40, "Cores: %d @ %d MHz", ESP.getChipCores(), (int)ESP.getCpuFreqMHz());
+  snprintf(lines[n++], 40, "Flash: %d MB", (int)(ESP.getFlashChipSize() / (1024 * 1024)));
+  snprintf(lines[n++], 40, "PSRAM: %d MB", (int)(ESP.getPsramSize() / (1024 * 1024)));
+  snprintf(lines[n++], 40, "Heap:  %d KB free", (int)(ESP.getFreeHeap() / 1024));
+  snprintf(lines[n++], 40, "MAC:   %s", WiFi.macAddress().c_str());
+  if (WiFi.status() == WL_CONNECTED)
+    snprintf(lines[n++], 40, "IP:    %s", WiFi.localIP().toString().c_str());
+  { uint32_t s = millis() / 1000;
+    snprintf(lines[n++], 40, "Uptime:%02u:%02u:%02u", s / 3600, (s / 60) % 60, s % 60); }
+  snprintf(lines[n++], 40, "Screen: ST7305 400x300");
+  snprintf(lines[n++], 40, "Made with Claude + coffee");
+
+  u8g2->setFont(u8g2_font_7x14_tf);
+  int top = 72, row = ROW_H + 2;
+  int vis = (SCREEN_H - 12 - top) / row;
+  if (about_scroll > n - vis) about_scroll = (n > vis) ? n - vis : 0;  // clamp
+  int y = top + ROW_H;
+  for (int i = about_scroll; i < n && i < about_scroll + vis; i++) {
+    u8g2->drawStr(LEFT_PAD, y, lines[i]);
+    y += row;
+  }
+  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->drawStr(LEFT_PAD, SCREEN_H - 4,
+                (n > vis) ? "[up/dn] scroll   [Esc] back" : "[Esc] back");
   u8g2->sendBuffer();
 }
 
@@ -1142,6 +1195,7 @@ void settings_render()
     case SS_FONT:    ss_render_font();    break;
     case SS_WIFI:    ss_render_wifi();    break;
     case SS_VPN:     ss_render_vpn();     break;
+    case SS_ABOUT:   ss_render_about();   break;
     case SS_SCAN:    ss_render_scanning();break;
     case SS_PICK:    ss_render_pick();    break;
     case SS_KNOWN:   ss_render_known();   break;

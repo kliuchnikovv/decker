@@ -61,6 +61,23 @@ void deck_loop();
 void deck_screen_begin();   // lcd.begin() + deck::u8g2 = lcd.getU8g2()
 void deck_screen_set_theme(bool dark);   // panel-wide inversion: dark = default look
 
+// status_bar.cpp — shared drawing helpers
+namespace deck {
+  // VPN mark: a drawn shield (12x14 from top-left x,top). filled = tunnel up,
+  // outline = idle. Honours the current draw colour. Replaces the fa-lock glyph.
+  void draw_vpn_shield(int x, int top, bool filled);
+}
+// Sentinel icon code for menu rows that should render the shield primitive
+// instead of a font glyph (draw_menu_row special-cases it).
+static constexpr uint16_t ICON_VPN_SHIELD = 0xFFFE;
+
+// mascot.cpp — animated Claude-style cat (sitting, tail up). Draws into the
+// current buffer at top-left (x,top); picks its animation frame from millis().
+namespace deck {
+  void draw_mascot(int x, int top);
+  constexpr int MASCOT_W = 46, MASCOT_H = 46;
+}
+
 // input.cpp — sticky modifier state (read-write; deck::ctrl_armed()/shift_armed()
 // in the public header are the read-only accessors apps get).
 extern bool ctrl_sticky;

@@ -3,3 +3,6 @@
 .DS_Store
 files.zip
 *.orig
+
+# Visual brainstorming companion (superpowers)
+.superpowers/
