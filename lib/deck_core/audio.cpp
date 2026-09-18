@@ -53,6 +53,24 @@ static int es8311_r(uint8_t reg) {
   return Wire.read();
 }
 
+// --- ES7210 mic ADC (input path) ---
+static uint8_t es7210_addr  = ES7210_ADDR;   // resolved by es7210_present()
+static bool    cap_available = false;         // ES7210 answered on I2C
+
+static bool es7210_w(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(es7210_addr);
+  Wire.write(reg); Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+// Probe the I2C bus for the ES7210 at its two possible addresses (0x40, 0x42).
+static bool es7210_present() {
+  for (uint8_t a : { (uint8_t)ES7210_ADDR, (uint8_t)0x42 }) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) { es7210_addr = a; return true; }
+  }
+  return false;
+}
+
 // ES8311 DAC-output init — external MCLK on GPIO16, MCLK = 256 x fs, 16-bit
 // standard I2S. Register VALUES from Waveshare's esp_codec_dev es8311 driver,
 // but ORDERED to match ESPHome's working es8311 component: assert reset FIRST,
@@ -133,6 +151,9 @@ void audio_begin() {
   }
   audio_ok = es8311_init_output(16000);
   Serial.printf("[audio] ES8311 init %s\r\n", audio_ok ? "OK" : "FAILED");
+  cap_available = es7210_present();
+  Serial.printf("[audio] ES7210 %s\r\n",
+                cap_available ? "detected" : "not found");
   if (audio_ok) {
     audio_q = xQueueCreate(4, sizeof(ToneReq));
     xTaskCreate(audio_task, "audio", 4096, nullptr, 1, nullptr);
@@ -252,4 +273,5 @@ namespace deck {
   void audio_set_volume(int pct) { a_volume = pct < 0 ? 0 : (pct > 100 ? 100 : pct); audio_cfg_save(); }
   int  audio_volume() { return a_volume; }
   bool audio_available() { return audio_ok; }
+  bool audio_capture_available() { return cap_available; }
 }

@@ -37,6 +37,7 @@
 #define I2S_DIN_PIN  10   // <- ES7210 (mics); unused in this phase
 #define PA_EN_PIN    46   // amplifier enable, high = on
 #define ES8311_ADDR  0x18
+#define ES7210_ADDR  0x40   // 4-ch mic ADC (fallback 0x42)
 
 // ---------------------------------------------------------------------------
 // key bindings (verbatim names from the pre-split main.cpp; distinct from the

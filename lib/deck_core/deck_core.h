@@ -107,6 +107,7 @@ namespace deck {
   void audio_set_volume(int pct);    // 0..100
   int  audio_volume();
   bool audio_available();            // ES8311 detected & inited
+  bool audio_capture_available();    // ES7210 mic ADC detected
 
   // ---- device control / diagnostics (for the Terminal console app) ----
   // Battery snapshot (uncalibrated; see battery.cpp).
