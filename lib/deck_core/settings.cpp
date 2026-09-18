@@ -139,6 +139,30 @@ static void shtc3_read()
   Wire.write(0xB0); Wire.write(0x98); Wire.endTransmission();
 }
 
+// --- public device-control wrappers (deck_core.h) for the Terminal console ---
+namespace deck {
+  bool theme_is_dark() { return theme_dark; }
+  void set_theme_dark(bool dark) { theme_dark = dark; theme_apply(); theme_save(); }
+
+  int  term_font_count() { return TERM_FONT_N; }
+  int  term_font_index() { return term_font_sel; }
+  void set_term_font(int idx) {
+    if (idx < 0) idx = 0; else if (idx >= TERM_FONT_N) idx = TERM_FONT_N - 1;
+    term_font_sel = idx; term_font_save(); deck_fire_term_font_cb();
+  }
+
+  void vpn_set_enabled(bool on) { ts_set_enabled(on); }
+
+  bool env_read(float *tempC, float *rh) {
+    sett_temp_c = NAN; sett_hum = NAN;
+    shtc3_read();
+    if (isnan(sett_temp_c)) return false;
+    if (tempC) *tempC = sett_temp_c;
+    if (rh)    *rh    = sett_hum;
+    return true;
+  }
+}
+
 void settings_enter() { ss = SS_MAIN; sett_last_sensor_ms = 0; }
 
 // --- Settings top-level menu (SS_MAIN) ---
@@ -149,7 +173,6 @@ static const uint16_t SS_MAIN_ICONS[] = { 0xF0AC,    0xF108,   0xF028,  0xF085, 
 static constexpr int SS_MAIN_N = 5;
 static int main_sel = 0;
 static int about_scroll = 0;   // SS_ABOUT vertical scroll (rows)
-static int sleep_sel = 0;   // SS_SLEEP field cursor: 0 = light timeout, 1 = deep timeout
 
 // Draw a menu row: optional icon + label; invert-selected background.
 static void draw_menu_row(int y, int row_h, bool sel, uint16_t icon, const char *label)
@@ -509,12 +532,11 @@ static void ss_render_sleep()
     u8g2->drawStr(SCREEN_W - 6 - u8g2->getStrWidth(vb), ry, vb);
     if (sel) u8g2->setDrawColor(1);
   };
-  row(90,  sleep_sel == 0, "Light sleep after", pwr_light_s);
-  row(120, sleep_sel == 1, "Deep sleep after",  pwr_deep_s);
+  row(90, true, "Light sleep after", pwr_light_s);
   u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, 160, "KEY: tap = light, hold = deep. KEY also wakes.");
+  u8g2->drawStr(LEFT_PAD, 160, "KEY: tap to sleep, tap again to wake.");
   u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
-                "[up/dn] field  [<]/[>] +-30s  [Enter] save");
+                "[<]/[>] +-30s   [Enter] save   [Esc] back");
   u8g2->sendBuffer();
 }
 
@@ -874,7 +896,7 @@ bool settings_key(uint8_t k)
         switch (screen_sel) {
           case 0: theme_saved = theme_dark; ss = SS_THEME; return true;
           case 1:                           ss = SS_FONT;  return true;
-          case 2: sleep_sel = 0;            ss = SS_SLEEP; return true;
+          case 2:                           ss = SS_SLEEP; return true;
           case 3: dim_saved = dim_n;        ss = SS_DIM;   return true;
         }
       }
@@ -907,14 +929,10 @@ bool settings_key(uint8_t k)
       if (k == CK_ESC)    { bat_cfg_load(); battery_sample(); ss = SS_SYSTEM; }
       return true;
     case SS_SLEEP: {
-      // Up/Down pick the field; Left/Right change it in 30s steps; Enter saves.
-      uint16_t *v    = (sleep_sel == 0) ? &pwr_light_s : &pwr_deep_s;
-      uint16_t vmax  = (sleep_sel == 0) ? 900 : 3600;   // light <=15min, deep <=60min
-      if (k == KEY_UP || k == KEY_DOWN) sleep_sel ^= 1;
-      if (k == KEY_LEFT)  { *v = (*v >= 30) ? *v - 30 : 0; }
-      if (k == KEY_RIGHT) { *v = (*v + 30 <= vmax) ? *v + 30 : vmax; }
-      if (k == KEY_ENTER) { if (pwr_deep_s && pwr_deep_s < pwr_light_s) pwr_deep_s = pwr_light_s;
-                            pwr_cfg_save(); ss = SS_SCREEN; }
+      // Left/Right change the light-sleep timeout in 30s steps; Enter saves.
+      if (k == KEY_LEFT)  { pwr_light_s = (pwr_light_s >= 30) ? pwr_light_s - 30 : 0; }
+      if (k == KEY_RIGHT) { pwr_light_s = (pwr_light_s + 30 <= 900) ? pwr_light_s + 30 : 900; }
+      if (k == KEY_ENTER) { pwr_cfg_save(); ss = SS_SCREEN; }
       if (k == CK_ESC)    { pwr_cfg_load(); ss = SS_SCREEN; }
       return true;
     }

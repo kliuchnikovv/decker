@@ -85,6 +85,12 @@ void battery_sample()
   }
 }
 
+namespace deck {
+  int  bat_percent()     { return bat_pct; }
+  int  bat_millivolts()  { return bat_mv; }
+  bool bat_is_charging() { return bat_charging; }
+}
+
 void battery_begin()
 {
   bat_cfg_load();

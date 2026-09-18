@@ -65,6 +65,7 @@ namespace deck {
   void ble_release(uint8_t k) { ble_kbd.release(k); }
   bool ble_enabled()          { return bt_enabled; }              // Settings master toggle
   bool ble_active()           { return ble_inited; }              // radio actually up right now
+  const char *ble_name()      { return bt_devname.c_str(); }      // advertised name
 
   // HID key codes re-exported from BleKeyboard.h (authoritative values, no
   // drift) — ble.cpp is the only TU that includes BleKeyboard.h.

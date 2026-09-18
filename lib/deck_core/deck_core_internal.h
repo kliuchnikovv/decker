@@ -163,7 +163,6 @@ extern bool audio_ok;
 
 // core_main.cpp — power/sleep config + idle tracking (Settings edits these)
 extern uint16_t pwr_light_s;      // idle secs -> light sleep (0 = disabled)
-extern uint16_t pwr_deep_s;       // idle secs -> deep sleep  (0 = disabled)
 extern uint32_t last_activity_ms; // reset on any key / button press
 void pwr_cfg_load();
 void pwr_cfg_save();

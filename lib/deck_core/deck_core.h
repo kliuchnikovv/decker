@@ -92,6 +92,7 @@ namespace deck {
   void   ble_release(uint8_t k);
   bool   ble_enabled();         // Settings master toggle state
   bool   ble_active();          // radio is actually up right now
+  const char *ble_name();       // advertised device name (Settings > Bluetooth)
   // HID key codes re-exported from BleKeyboard.h (authoritative values, no
   // drift — ble.cpp is the only TU that includes BleKeyboard.h).
   extern const uint8_t BK_LCTRL, BK_LSHIFT, BK_ESC, BK_TAB, BK_RETURN,
@@ -106,6 +107,24 @@ namespace deck {
   void audio_set_volume(int pct);    // 0..100
   int  audio_volume();
   bool audio_available();            // ES8311 detected & inited
+
+  // ---- device control / diagnostics (for the Terminal console app) ----
+  // Battery snapshot (uncalibrated; see battery.cpp).
+  int  bat_percent();                // 0..100, -1 before first sample
+  int  bat_millivolts();
+  bool bat_is_charging();            // best-effort heuristic
+  // Environment (SHTC3). Triggers a fresh blocking read (~15ms). Returns false
+  // if the sensor did not answer; *tempC / *rh are set on success.
+  bool env_read(float *tempC, float *rh);
+  // Theme (panel inversion). dark = default look.
+  bool theme_is_dark();
+  void set_theme_dark(bool dark);    // applies live + persists
+  // Terminal font selection (shared with Settings -> Screen -> Font).
+  int  term_font_count();
+  int  term_font_index();
+  void set_term_font(int idx);       // clamps, persists, fires the reflow cb
+  // VPN (Tailscale) master toggle. Mirrors Settings -> Network -> Tailscale.
+  void vpn_set_enabled(bool on);
 }
 
 extern "C" const uint8_t u8g2_font_nerd15_tf[];
