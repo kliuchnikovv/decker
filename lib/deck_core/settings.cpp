@@ -1128,8 +1128,8 @@ static void ss_render_about()
   u8g2->drawStr(LEFT_PAD, 46, "About");
   u8g2->drawHLine(0, 54, SCREEN_W);
 
-  // Small mascot in the header, top-right.
-  deck::draw_mascot(SCREEN_W - deck::MASCOT_W - 8, 20);
+  // Mascot in the free bottom-right area (text lines are short + left-aligned).
+  deck::draw_mascot(SCREEN_W - deck::MASCOT_W - 10, SCREEN_H - deck::MASCOT_H - 18);
 
   // Build the info lines once per frame (cheap; live values want the refresh).
   char lines[16][40];

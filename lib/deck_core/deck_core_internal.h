@@ -75,7 +75,7 @@ static constexpr uint16_t ICON_VPN_SHIELD = 0xFFFE;
 // current buffer at top-left (x,top); picks its animation frame from millis().
 namespace deck {
   void draw_mascot(int x, int top);
-  constexpr int MASCOT_W = 46, MASCOT_H = 46;
+  constexpr int MASCOT_W = 48, MASCOT_H = 48;
 }
 
 // input.cpp — sticky modifier state (read-write; deck::ctrl_armed()/shift_armed()

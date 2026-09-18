@@ -35,8 +35,8 @@ void launcher_render()
     u8g2->drawStr(LEFT_PAD + 6, baseline, title);
   }
   // Animated mascot in the right of the header zone (status bar ends at 18,
-  // divider at 64 — the cat's 44px body sits between them).
-  deck::draw_mascot(SCREEN_W - deck::MASCOT_W - 12, 19);
+  // divider at 64 — the cat sits between them, feet resting on the divider).
+  deck::draw_mascot(SCREEN_W - deck::MASCOT_W - 12, 16);
   u8g2->drawHLine(0, 64, SCREEN_W);
   int y = 96;
   int row_h = 44;
