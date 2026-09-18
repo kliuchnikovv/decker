@@ -9,26 +9,43 @@ using namespace deck;   // u8g2, SCREEN_W, STATUS_H, ... (avoids per-line qualif
 
 namespace deck {
 
-// Shield VPN mark (see deck_core_internal.h). Flat top, straight shoulders,
-// pointed bottom — reads as a security badge at 12x14. Filled = tunnel up.
+// Shield VPN mark (see deck_core_internal.h): a heraldic shield — rounded top
+// shoulders, sides curving in to a point — with a check emblem ("secured").
+// 13x15. filled = tunnel up (solid shield, knocked-out check); else outline +
+// inked check. Uses the current draw colour, so it inverts correctly on a
+// selected (highlighted) menu row.
 void draw_vpn_shield(int x, int top, bool filled)
 {
-  const int w = 12, hUp = 8, hTip = 6;
-  int xr = x + w - 1, xc = x + w / 2;
-  int yShoulder = top + hUp, yTip = top + hUp + hTip;
+  // half-width per row: widest at the shoulders, tapering to a point.
+  static const int8_t hw[15] = {4,5,6,6,6,6,6,6,5,5,4,3,3,2,0};
+  const int cx = x + 6;
+  const uint8_t fg = u8g2->getDrawColor();
+  const uint8_t bg = fg ? 0 : 1;
+
   if (filled) {
-    u8g2->drawBox(x, top, w, hUp);
-    for (int i = 0; i < hTip; i++) {
-      int inset = (w / 2) * i / hTip;
-      u8g2->drawHLine(x + inset, yShoulder + i, w - 2 * inset);
-    }
+    for (int r = 0; r < 15; r++)
+      u8g2->drawHLine(cx - hw[r], top + r, 2 * hw[r] + 1);
   } else {
-    u8g2->drawHLine(x, top, w);
-    u8g2->drawVLine(x, top, hUp);
-    u8g2->drawVLine(xr, top, hUp);
-    u8g2->drawLine(x, yShoulder, xc, yTip);
-    u8g2->drawLine(xr, yShoulder, xc, yTip);
+    u8g2->drawHLine(cx - hw[0], top, 2 * hw[0] + 1);           // top cap
+    for (int r = 1; r < 15; r++) {                             // side edges
+      u8g2->drawPixel(cx - hw[r], top + r);
+      u8g2->drawPixel(cx + hw[r], top + r);
+      // fill the horizontal step between adjacent rows so the outline is closed
+      int d = hw[r - 1] - hw[r];
+      if (d > 0) {
+        u8g2->drawHLine(cx - hw[r - 1], top + r, d);
+        u8g2->drawHLine(cx + hw[r] + 1, top + r, d);
+      }
+    }
   }
+
+  // Check emblem, two strokes, drawn 2px thick for legibility.
+  u8g2->setDrawColor(filled ? bg : fg);
+  for (int dy = 0; dy < 2; dy++) {
+    u8g2->drawLine(cx - 3, top + 6 + dy, cx - 1, top + 8 + dy);
+    u8g2->drawLine(cx - 1, top + 8 + dy, cx + 3, top + 4 + dy);
+  }
+  u8g2->setDrawColor(fg);
 }
 
 void draw_status_bar()
