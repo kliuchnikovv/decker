@@ -2,6 +2,7 @@
 #include <Preferences.h>
 #include <Wire.h>
 #include "driver/i2s.h"   // core 2.0.17 / IDF 4.4 legacy API
+#include <math.h>          // sinf/expf for the marimba-pluck voice
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -174,6 +175,11 @@ static void i2s_tx_begin() {
 // --- Square-wave tone generator, blocking, with PA gating + PCM-amplitude volume ---
 #define PA_TAIL_MS 30
 
+// Marimba-pluck voice: a sine fundamental with a touch of the 4th harmonic
+// (two octaves up — the timbre that reads as "wooden mallet"), shaped by a
+// short attack (kills the on-click) and an exponential decay (percussive, so
+// the note plucks and rings down instead of buzzing at full level). Replaces
+// the old full-amplitude square wave.
 static void play_tone(int freq_hz, int ms) {
   if (!audio_ok || freq_hz <= 0 || ms <= 0) return;
   i2s_tx_begin();
@@ -181,17 +187,23 @@ static void play_tone(int freq_hz, int ms) {
   digitalWrite(PA_EN_PIN, HIGH);                       // amp on
   delay(2);                                            // let PA settle (reduce pop)
 
-  int16_t amp = (int16_t)(0x3FFF * (a_volume / 100.0f)); // volume via amplitude
-  const int half = AUDIO_SR / (freq_hz * 2);          // frames per half-period
+  const float amp0   = 0x3FFF * (a_volume / 100.0f);   // peak amplitude (volume)
+  const float w      = 2.0f * (float)M_PI * freq_hz / AUDIO_SR;  // rad/frame
+  const int   total  = (AUDIO_SR * ms) / 1000;         // total frames
+  const float attack = AUDIO_SR * 0.003f;              // 3ms attack ramp
+  const float tau    = (float)total / 4.0f;            // ~4 time-constants over the note
   int32_t buf[128 * 2];                                // 128 stereo frames: L,R, 32-bit slots
-  int total = (AUDIO_SR * ms) / 1000;                 // total frames
-  int n = 0, phase = 0; bool high = true;
+  int n = 0;
   while (n < total) {
     int f = 0;
     for (; f < 128 && n < total; f++, n++) {
-      int32_t s = (int32_t)(high ? amp : (int16_t)-amp) << 16;  // 16-bit MSB-justified
-      buf[f * 2] = s; buf[f * 2 + 1] = s;             // same sample to L + R
-      if (--phase <= 0) { high = !high; phase = half; }
+      float s   = sinf(w * n) + 0.12f * sinf(4.0f * w * n);   // fundamental + 4th harmonic
+      s        *= (1.0f / 1.12f);                             // normalize back to <= 1
+      float env = expf(-(float)n / tau);                      // percussive decay
+      if (n < attack) env *= (float)n / attack;               // short attack (anti-click)
+      int16_t v = (int16_t)(amp0 * env * s);
+      int32_t sample = (int32_t)v << 16;                      // 16-bit MSB-justified
+      buf[f * 2] = sample; buf[f * 2 + 1] = sample;           // same sample to L + R
     }
     size_t wrote = 0;
     i2s_write(I2S_NUM_0, buf, f * 2 * sizeof(int32_t), &wrote, portMAX_DELAY);
@@ -207,10 +219,13 @@ static void play_tone(int freq_hz, int ms) {
 }
 
 struct ToneSpec { int freq; int ms; };
+// Marimba plucks: ms is the ring-down length (the exp envelope makes the tail
+// fade, so longer = more resonant, not louder). Pitched so the three notes
+// read distinctly: BELL mid, CONNECT bright/high, ERROR low.
 static const ToneSpec NOTIFY_TONES[] = {
-  { 1200, 150 },  // NOTIFY_BELL
-  {  900, 120 },  // NOTIFY_CONNECT
-  {  400, 200 },  // NOTIFY_ERROR
+  { 1175, 260 },  // NOTIFY_BELL    — D6
+  { 1568, 240 },  // NOTIFY_CONNECT — G6, brighter
+  {  440, 320 },  // NOTIFY_ERROR   — A4, low + longer
 };
 
 // --- Non-blocking enqueue with BEL debounce/coalescing ---
