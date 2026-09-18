@@ -6,3 +6,6 @@ files.zip
 
 # Visual brainstorming companion (superpowers)
 .superpowers/
+
+# git worktrees (SDD isolation)
+.worktrees/
