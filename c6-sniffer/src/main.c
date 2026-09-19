@@ -38,5 +38,13 @@ void app_main(void) {
   esp_ieee802154_set_rx_when_idle(true);
   esp_ieee802154_receive();
   uart_line("# sniffer started\n");
-  while (1) { vTaskDelay(pdMS_TO_TICKS(1000)); }
+  uint32_t total = 0;
+  while (1) {
+    total++;
+    uart_line("F,15,TEST,0x0001,0x0000,-50,200\n");
+    char s[48];
+    snprintf(s, sizeof(s), "S,%lu,1,15\n", (unsigned long)total);
+    uart_line(s);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
 }
