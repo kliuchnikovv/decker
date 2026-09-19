@@ -9,3 +9,4 @@ files.zip
 
 # git worktrees (SDD isolation)
 .worktrees/
+c6-sniffer/sdkconfig.c6
