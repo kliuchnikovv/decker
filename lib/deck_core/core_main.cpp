@@ -42,34 +42,23 @@ void pwr_cfg_save()
   prefs.end();
 }
 
-static void pwr_sleep_note()
-{
-  if (!deck::u8g2) return;
-  deck::u8g2->clearBuffer(); deck::u8g2->setDrawColor(1);
-  deck::u8g2->setFont(u8g2_font_10x20_tf);
-  const char *l1 = "Sleeping";
-  deck::u8g2->drawStr((deck::SCREEN_W - deck::u8g2->getStrWidth(l1)) / 2, 150, l1);
-  deck::u8g2->setFont(u8g2_font_6x13_tf);
-  const char *l2 = "press side button to wake";
-  deck::u8g2->drawStr((deck::SCREEN_W - deck::u8g2->getStrWidth(l2)) / 2, 175, l2);
-  deck::u8g2->sendBuffer();
-}
-
 static void enter_light_sleep()
 {
-  pwr_sleep_note();
-  delay(80);
-  gpio_wakeup_enable((gpio_num_t)PIN_WAKE_BTN, GPIO_INTR_LOW_LEVEL);
+  deck::sleep_anim_enter();     // falling-asleep transition; leaves the rest cat on the panel
+  delay(60);                    // let the final frame latch before the MCU halts
+  gpio_wakeup_enable((gpio_num_t)PIN_SLEEP_BTN, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
-  esp_light_sleep_start();                        // wakes only on the side button
-  gpio_wakeup_disable((gpio_num_t)PIN_WAKE_BTN);
+  esp_light_sleep_start();                        // wakes only on the BOOT button
+  gpio_wakeup_disable((gpio_num_t)PIN_SLEEP_BTN);
+  deck::sleep_anim_wake();      // startle on resume, then hand back to the UI
   last_activity_ms = millis(); dirty = true; btn_ignore_hold = true;  // resume
 }
 
 static void pwr_begin()
 {
   pwr_cfg_load();
-  pinMode(PIN_WAKE_BTN, INPUT_PULLUP);
+  pinMode(PIN_SLEEP_BTN, INPUT_PULLUP);      // BOOT: sleep
+  pinMode(PIN_DICTATE_BTN, INPUT_PULLUP);    // KEY: dictation
   last_activity_ms = millis();
 }
 
@@ -185,11 +174,11 @@ void deck_loop()
     if (bat_pct != prev_pct || bat_charging != prev_chg) dirty = true;
   }
 
-  // KEY side button (GPIO18): a tap enters light sleep; the same button wakes,
-  // and the press that woke us is ignored until released. (Deep sleep removed.)
+  // BOOT button (GPIO0): a tap enters light sleep; the same button wakes, and the
+  // press that woke us is ignored until released. (Deep sleep removed.)
   static uint32_t btn_down_ms = 0;
   {
-    bool down = (digitalRead(PIN_WAKE_BTN) == LOW);
+    bool down = (digitalRead(PIN_SLEEP_BTN) == LOW);
     uint32_t now = millis();
     if (btn_ignore_hold) {
       if (!down) btn_ignore_hold = false;          // wake-press released -> resume normal
@@ -202,6 +191,10 @@ void deck_loop()
       if (held > 40) enter_light_sleep();
     }
   }
+
+  // KEY button (GPIO18): free for now — dictation (voice STT) is disabled pending
+  // a lighter transport (the SSH-exec approach exhausted RAM alongside mosh).
+  // Intentionally not wired to anything, so a press does nothing (no stray key).
 
   // Idle sleep: light sleep after the timeout.
   uint32_t idle = millis() - last_activity_ms;

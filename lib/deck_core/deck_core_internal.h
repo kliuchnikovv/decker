@@ -26,8 +26,11 @@
 
 // Battery sense on GPIO4 (ADC1_CH3): VBAT-[R21 200k]-GPIO4-[R23 100k]-GND => /3.
 #define PIN_BAT_ADC 4
-// Side button Key4 on GPIO18 (active-low, hw pull-up); sleep/wake button.
-#define PIN_WAKE_BTN 18
+// Board buttons (active-low, hw pull-up). BOOT=GPIO0 drives light sleep +
+// wake; KEY=GPIO18 is the in-session dictation trigger. (PWR is a hardware
+// power latch, not a firmware GPIO.)
+#define PIN_SLEEP_BTN   0    // BOOT button
+#define PIN_DICTATE_BTN 18   // KEY button
 
 // Audio (Waveshare RLCD-4.2): ES8311 DAC on shared I2C, I2S TX to speaker via PA.
 #define I2S_MCLK_PIN 16
@@ -77,6 +80,11 @@ static constexpr uint16_t ICON_VPN_SHIELD = 0xFFFE;
 namespace deck {
   void draw_mascot(int x, int top);
   constexpr int MASCOT_W = 48, MASCOT_H = 48;
+  // catsleep.cpp — the lying "sleep" cat shown around light sleep. enter() plays
+  // the falling-asleep transition and leaves the rest frame on the panel; wake()
+  // plays the startle on resume. Both are blocking (they own sendBuffer + delay).
+  void sleep_anim_enter();
+  void sleep_anim_wake();
 }
 
 // input.cpp — sticky modifier state (read-write; deck::ctrl_armed()/shift_armed()

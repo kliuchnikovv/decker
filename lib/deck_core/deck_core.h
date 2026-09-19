@@ -53,7 +53,8 @@ namespace deck {
 
   // ---- keyboard ----
   enum Key : uint8_t { K_ENTER=0x0D, K_BKSP=0x08, K_ESC=0x1B,
-                       K_LEFT=0xB4, K_UP=0xB5, K_DOWN=0xB6, K_RIGHT=0xB7, K_TAB=0x09 };
+                       K_LEFT=0xB4, K_UP=0xB5, K_DOWN=0xB6, K_RIGHT=0xB7, K_TAB=0x09,
+                       K_DICTATE=0x8D };  // synthetic: KEY button press (in-session voice)
   bool ctrl_armed();
   bool shift_armed();
   void ctrl_arm(bool v);    // apps outside the sticky-modifier owner (input.cpp)
@@ -145,6 +146,23 @@ namespace deck {
   // app-ssh installs the writer; other apps call ssh_send_input.
   void  ssh_register_input_writer(void (*fn)(const char *, size_t));
   void  ssh_send_input(const char *s, size_t n);
+
+  // Transport-agnostic "is a shell live" flag (true for both raw-SSH and mosh),
+  // for apps that need to know a session exists (ssh_active_session() is null on
+  // mosh). app-ssh maintains it.
+  void  ssh_set_shell_active(bool on);
+  bool  ssh_shell_active();
+
+  // Run a one-shot command on the connected host with stdin/stdout capture
+  // (e.g. deck-stt for speech-to-text). app-ssh implements it by opening a fresh
+  // short-lived SSH connection using the active connection's creds + routing
+  // (tunnel for tailnet), so it works over mosh too. Blocks for the round-trip —
+  // call it from a dedicated big-stack task, not the render loop. Writes at most
+  // out_cap-1 bytes + NUL to `out`; returns true on a non-empty result.
+  void  ssh_register_exec_capture(bool (*fn)(const char *cmd, const uint8_t *in,
+                                             size_t in_len, char *out, size_t out_cap));
+  bool  ssh_exec_capture(const char *cmd, const uint8_t *in, size_t in_len,
+                         char *out, size_t out_cap);
 }
 
 extern "C" const uint8_t u8g2_font_nerd15_tf[];

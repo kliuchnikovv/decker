@@ -7,6 +7,10 @@
 # Debug offline:  cat clip.wav | deck-stt
 set -euo pipefail
 
+# The SSH exec channel runs a non-login shell without Homebrew on PATH, so make
+# whisper-cli (and friends) findable regardless of how we were invoked.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+
 MODEL="${DECK_STT_MODEL:-$HOME/.local/share/whisper/ggml-base.bin}"
 
 if ! command -v whisper-cli >/dev/null 2>&1; then
