@@ -10,7 +10,7 @@
 #define UART_PORT   UART_NUM_1
 #define UART_TX_PIN 5     // -> S3 GP1 (RX). Подтвердить по silk C6.
 #define UART_RX_PIN 4     // <- S3 GP17 (TX)
-#define SNIFF_CHANNEL 15
+#define SNIFF_CHANNEL 20   // user's Zigbee network channel (found by scan). Task 11 adds BOOT hop.
 
 static void uart_init(void) {
   uart_config_t cfg = {
