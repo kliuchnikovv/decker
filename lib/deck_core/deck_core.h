@@ -108,6 +108,14 @@ namespace deck {
   int  audio_volume();
   bool audio_available();            // ES8311 detected & inited
   bool audio_capture_available();    // ES7210 mic ADC detected
+  // Mic capture (mono 16 kHz / 16-bit into a PSRAM buffer). Non-blocking start;
+  // a task drains I2S RX until stop or the 30 s cap. Beep output is suppressed
+  // while capturing (shared I2S port).
+  bool   audio_capture_start();
+  bool   audio_capture_active();
+  size_t audio_capture_stop();       // stop; returns #samples captured
+  size_t audio_captured_samples();
+  const int16_t* audio_capture_data();
 
   // ---- device control / diagnostics (for the Terminal console app) ----
   // Battery snapshot (uncalibrated; see battery.cpp).
