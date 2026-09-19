@@ -134,6 +134,17 @@ namespace deck {
   void set_term_font(int idx);       // clamps, persists, fires the reflow cb
   // VPN (Tailscale) master toggle. Mirrors Settings -> Network -> Tailscale.
   void vpn_set_enabled(bool on);
+
+  // ---- SSH session bridge (opaque; deck_core stays libssh-agnostic) ----
+  // app-ssh publishes its live ssh_session here so other apps (e.g. app-audio-stt
+  // opening a second exec channel) can reach it without touching app-ssh's
+  // internals. The pointer is an ssh_session cast to void*; nullptr = no session.
+  void  ssh_set_active_session(void *s);
+  void *ssh_active_session();
+  // Write bytes to the live interactive shell channel (keystroke injection).
+  // app-ssh installs the writer; other apps call ssh_send_input.
+  void  ssh_register_input_writer(void (*fn)(const char *, size_t));
+  void  ssh_send_input(const char *s, size_t n);
 }
 
 extern "C" const uint8_t u8g2_font_nerd15_tf[];

@@ -128,6 +128,22 @@ struct App {
 - `deck::ble_connected()/ble_enabled()`
 - HID-коды `deck::BK_LCTRL, BK_LSHIFT, BK_ESC, BK_TAB, BK_RETURN, BK_BACKSPACE, BK_UP, BK_DOWN, BK_LEFT, BK_RIGHT` — реэкспорт из `BleKeyboard.h`, авторитетные значения (только `ble.cpp` в core включает сам `BleKeyboard.h`).
 
+**Аудио / микрофон:**
+- Вывод: `deck::audio_notify(n)/audio_beep(f,ms)/audio_set_enabled/enabled/set_volume/volume/available`.
+- Вход (ES7210): `deck::audio_capture_available()`, `audio_capture_start()/stop()/active()`,
+  `audio_captured_samples()`, `audio_capture_data()` — моно 16кГц/16бит в PSRAM.
+
+**SSH-мост (единственная межприложенческая граница):**
+- `deck::ssh_set_active_session(void*)` / `deck::ssh_active_session()` — app-ssh
+  публикует свою живую `ssh_session` (как `void*`, чтобы core не тянул libssh);
+  другое приложение (app-audio-stt) может открыть на ней второй канал. Для
+  mosh-соединений сессия не хранится → `ssh_active_session()` вернёт `nullptr`.
+- `deck::ssh_register_input_writer(fn)` / `deck::ssh_send_input(s,n)` — вставка
+  текста в активный шелл, независимо от транспорта (роутится на mosh `sendKeys`
+  или запись в ssh-канал). app-ssh ставит writer при подключении.
+- Это единственный санкционированный способ дотянуться до чужой SSH-сессии;
+  приложения НЕ лезут в статики друг друга напрямую.
+
 Всё, чего в этом списке нет (пины, регистры I²C, `deck_core_internal.h`,
 `WiFiMulti`, `BleKeyboard` напрямую и т.п.) — приватные детали core.
 Приложения их не видят и видеть не должны.
