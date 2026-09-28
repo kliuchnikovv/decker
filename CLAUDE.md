@@ -26,12 +26,13 @@
 | I²C | SDA=13, SCL=14 (единственная шина; наружу выведена под подписью SDA/SCL) |
 | Клавиатура | CardKB v1.1 @ 0x5F, питание от **VBUS** (5V — от 3V3 стартует, но I²C молчит) |
 | Кнопки клавы | Enter=0x0D, Bksp=0x08, Esc=0x1B, ←↑↓→=0xB4/0xB5/0xB6/0xB7, Tab=0x09, Fn+Tab=0x8C |
-| Датчики I²C | 0x18 (ES8311), 0x40 (что-то бортовое, конфликтует с колесом), 0x51 (PCF85063 RTC), 0x70 (SHTC3), 0x5F (CardKB) |
+| Датчики I²C | 0x18 (ES8311), 0x40 (ES7210 mic ADC), 0x51 (PCF85063 RTC), 0x70 (SHTC3), 0x5F (CardKB) |
+| Колесо | carotoe M5-Scroll clone, **3.3V**, I²C 0x40 на второй шине (`Wire1`). SDA=GPIO1, SCL=GPIO2, VCC=3V3, GND=GND (pin-header). **Не** параллелить с CardKB — 0x40 конфликтует с ES7210 на первичной шине. Chip 3.3V-only: при 5V VCC проседает до ~1.2V и колесо не отвечает. |
 | MCU | ESP32-S3, 16MB Flash / 8MB PSRAM (`qio_opi`) |
 
-Колесо (carotoe M5-Scroll clone, I²C 0x40) — **ещё не пришло**. Когда будет:
-0x40 конфликтует с бортовым — потребуется вторая I²C-шина через
-свободные GPIO (1/2/3/17 разведены на pin-header).
+Протокол колеса (по-живому найден, доки нет): reg `0x10` byte 0 — 8-bit
+счётчик позиции (wrap-around, ±1 за клик); reg `0x20` byte 0 — кнопка
+(0x01 = idle, 0x00 = pressed).
 
 **USB на маке:** порт `/dev/cu.usbmodem*`. Один физический порт мака
 глючит для esptool (заливка виснет на 5+ минут). Если такое — попросить
@@ -108,6 +109,16 @@ Battery, **Screen**, Time zone, About.
 - Cursor — underscore (не XOR-box, чтобы не портить текст под собой)
 - **Нет:** SGR reverse-video, mouse, DECAWM control, scroll region
 
+### Колесо-скролл (carotoe M5-Scroll clone)
+Драйвер в `lib/deck_core/wheel.cpp` на вторичной шине `Wire1` (SDA=1,
+SCL=2, addr 0x40, 3.3V). Poll 50 Гц: читает reg 0x10 (позиция, 8-bit
+wrap) и reg 0x20 (кнопка). Ядро синтезирует rotation → `K_UP`/`K_DOWN`,
+click → `K_ENTER` перед CardKB-поллом — приложения получают их через
+существующий `handle_key` без правок. Работает в лаунчере, Settings
+(листание меню + изменение значений в редакторах), app-terminal
+(scrollback), app-ssh (список хостов, форма), app-btkbd (шлёт HID Up/Down).
+Если колесо не подключено (`wheel_present=false`) — тихо no-op.
+
 ### Клавиатура-модификаторы
 - Обычные клавиши и стрелки → в shell как `\x1b[A/B/C/D`
 - **Двойной тап Tab** → sticky Ctrl (badge `CTRL`) — следующий letter
@@ -133,7 +144,6 @@ NTP через `configTime()` при загрузке, часовой пояс �
 ## 4. Что ещё не сделано
 
 - **Батарея** — GPIO4 ADC, калибровка не сделана (не знаю точный делитель)
-- **Колесо-скролл** — не пришло; понадобится вторая I²C-шина
 - **Alt-screen у Claude Code** — TUI работает, но Claude не переключается в
   `?1049`, поэтому `starship prompt` виден поверх интерфейса
 - **Tailscale/WireGuard** — отложено; пока только локальная сеть

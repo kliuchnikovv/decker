@@ -75,6 +75,8 @@ void deck_setup()
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(100000);
 
+  wheel_begin();     // secondary I2C bus for the scroll wheel (no-op if absent)
+
   audio_begin();
 
   WiFi.mode(WIFI_STA);
@@ -122,6 +124,25 @@ void deck_loop()
 
   ts_serial_poll();          // USB-serial provisioning: "ts set authkey=..", "ts on/off/show"
   sysmon_sample();           // CPU-load estimate (self-gated to ~500ms windows)
+
+  // Scroll wheel: synthesize K_UP / K_DOWN per rotation step, K_ENTER on click.
+  // Every existing app already handles those keys — no per-app plumbing needed.
+  // Wheel events skip the CardKB double-tap / auto-repeat tracker so slow turns
+  // don't accidentally arm sticky Ctrl/Shift or trigger 10Hz repeat.
+  {
+    int8_t wd = 0; bool wc = false;
+    if (wheel_poll(&wd, &wc)) {
+      last_activity_ms = millis();
+      repeat_key = 0;                 // any wheel input cancels a synthesised repeat
+      if (wd != 0) {
+        uint8_t synth = (wd < 0) ? KEY_UP : KEY_DOWN;
+        int steps = wd < 0 ? -wd : wd;
+        if (steps > 8) steps = 8;     // clamp bursts so a big flick doesn't hang the UI
+        for (int i = 0; i < steps; i++) dispatch_key(synth);
+      }
+      if (wc) dispatch_key(KEY_ENTER);
+    }
+  }
 
   Wire.requestFrom((uint8_t)CARDKB_ADDR, (uint8_t)1);
   if (Wire.available()) {

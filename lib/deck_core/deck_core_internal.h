@@ -24,6 +24,15 @@
 #define CARDKB_ADDR 0x5F
 #define SHTC3_ADDR 0x70
 
+// Scroll wheel (carotoe M5-Scroll clone) on a SECOND I2C bus. The wheel's
+// I2C address (0x40) collides with the on-board ES7210 mic ADC on the primary
+// bus, so it must be wired to free GPIOs on the pin-header. Pins 1/2 chosen
+// as the lowest free ADC-capable pair (avoid GPIO3 — strapping/JTAG source).
+// Solder wheel: VCC->3V3, GND->GND, SDA->GPIO1, SCL->GPIO2.
+#define WHEEL_SDA_PIN 1
+#define WHEEL_SCL_PIN 2
+#define WHEEL_ADDR    0x40
+
 // Battery sense on GPIO4 (ADC1_CH3): VBAT-[R21 200k]-GPIO4-[R23 100k]-GND => /3.
 #define PIN_BAT_ADC 4
 // Board buttons (active-low, hw pull-up). BOOT=GPIO0 drives light sleep +
@@ -191,3 +200,11 @@ extern int launcher_sel;
 extern int current_app;
 void launcher_render();
 void launcher_key(uint8_t k);
+
+// wheel.cpp — I2C scroll wheel on a secondary bus (Wire1). wheel_begin()
+// probes the chip and silently no-ops if absent (fine before hardware is
+// wired). wheel_poll() returns true when a rotation step or click happened;
+// core_main dispatches steps as synthetic K_UP/K_DOWN and clicks as K_ENTER
+// so every existing app inherits wheel support without touching handle_key.
+void wheel_begin();
+bool wheel_poll(int8_t *out_delta, bool *out_click);
