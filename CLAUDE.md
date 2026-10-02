@@ -112,12 +112,41 @@ Battery, **Screen**, Time zone, About.
 ### Колесо-скролл (carotoe M5-Scroll clone)
 Драйвер в `lib/deck_core/wheel.cpp` на вторичной шине `Wire1` (SDA=1,
 SCL=2, addr 0x40, 3.3V). Poll 50 Гц: читает reg 0x10 (позиция, 8-bit
-wrap) и reg 0x20 (кнопка). Ядро синтезирует rotation → `K_UP`/`K_DOWN`,
-click → `K_ENTER` перед CardKB-поллом — приложения получают их через
-существующий `handle_key` без правок. Работает в лаунчере, Settings
-(листание меню + изменение значений в редакторах), app-terminal
-(scrollback), app-ssh (список хостов, форма), app-btkbd (шлёт HID Up/Down).
-Если колесо не подключено (`wheel_present=false`) — тихо no-op.
+wrap) и reg 0x20 (кнопка). Ядро синтезирует rotation → `K_WHEEL_UP`/
+`K_WHEEL_DOWN` (0xB8/0xB9), click → `K_ENTER` перед CardKB-поллом.
+
+Приложения:
+- **launcher, settings** (все меню и редакторы значений) — алиасят
+  `K_WHEEL_UP/DOWN` к `K_UP/K_DOWN`
+- **app-terminal** — то же (scroll в буфере)
+- **app-btkbd** — то же (шлёт HID Up/Down паре)
+- **app-ssh список/форма** — то же
+- **app-ssh session** (интересный случай):
+  - Если alt-screen активен (TUI типа `less`/`vim`/`tmux`) → шлёт
+    `\x1b[5~` / `\x1b[6~` (Page Up / Page Down) удалённому TUI
+  - Иначе → локальный scrollback (см. ниже). Любая другая клавиша
+    моментально snap-back к live-курсору
+- Если колесо не подключено (`wheel_present=false`) — тихо no-op
+
+### SSH scrollback (locally-cached history)
+- Ring buffer 200 строк в PSRAM (`term_sb`), заполняется двумя путями:
+  1. Прямой хук в `term_scroll_up` — работает для raw SSH-стрима, где
+     каждая ушедшая строка проходит через VT-скролл
+  2. Frame-diff в `term_snap_and_push` — heuristic для случаев когда
+     scroll не приходит явно (partial mosh случаи)
+- В mosh-режиме подключаем `MoshClient::setAckMode(MOSH_SCROLL_REPAINT)`
+  — see `MoshESP32/src/MoshClient.h`, — либа prepend'ит `\n` за каждый
+  MoshTerminal-scroll, наш парсер видит как обычный скролл и пушит в ring
+- Индикатор в правом верхнем углу `▲ N/M` когда прокручен назад
+
+**Известный лимит mosh:** мош-протокол шлёт клиенту только «финальное
+состояние экрана» ровно на N строк, где N = размер клиентского
+терминала (тот, что мы сообщили через `resize`). Всё, что было выше
+на серверной стороне — потеряно. Для burst'ов типа `seq 1000`
+scrollback пустой (сервер держит только последние 23 строки и
+их-то и присылает). **Обход:** запускать `tmux` или `screen` на
+хосте — они держат собственную историю независимо от мош; wheel в
+tmux copy-mode → Page Up работает как в любой TUI.
 
 ### Клавиатура-модификаторы
 - Обычные клавиши и стрелки → в shell как `\x1b[A/B/C/D`

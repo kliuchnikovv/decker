@@ -54,6 +54,13 @@ namespace deck {
   // ---- keyboard ----
   enum Key : uint8_t { K_ENTER=0x0D, K_BKSP=0x08, K_ESC=0x1B,
                        K_LEFT=0xB4, K_UP=0xB5, K_DOWN=0xB6, K_RIGHT=0xB7, K_TAB=0x09,
+                       // Synthesised by the scroll-wheel driver (wheel.cpp).
+                       // Apps that don't care about the source treat them as
+                       // K_UP/K_DOWN — a single `case` line does the alias.
+                       // Apps that want distinct scroll behaviour (e.g. app-ssh
+                       // scrolls its history instead of sending arrows) handle
+                       // them separately.
+                       K_WHEEL_UP=0xB8, K_WHEEL_DOWN=0xB9,
                        K_DICTATE=0x8D };  // synthetic: KEY button press (in-session voice)
   bool ctrl_armed();
   bool shift_armed();

@@ -135,7 +135,7 @@ void deck_loop()
       last_activity_ms = millis();
       repeat_key = 0;                 // any wheel input cancels a synthesised repeat
       if (wd != 0) {
-        uint8_t synth = (wd < 0) ? KEY_UP : KEY_DOWN;
+        uint8_t synth = (wd < 0) ? KEY_WHEEL_UP : KEY_WHEEL_DOWN;
         int steps = wd < 0 ? -wd : wd;
         if (steps > 8) steps = 8;     // clamp bursts so a big flick doesn't hang the UI
         for (int i = 0; i < steps; i++) dispatch_key(synth);
@@ -230,6 +230,19 @@ void deck_loop()
     dirty = false;
     if (current_app < 0) launcher_render();
     else                 deck_app_list()[current_app]->render();
+  }
+
+  // ST7305 ghost-buster. The only clearing method that actually works is a
+  // panel-wide inversion flash — ugly if it fires DURING a scroll. Fire it
+  // ONCE per activity burst, after things have settled (~1.2s since the last
+  // keypress / wheel tick). last_activity_ms is updated by every input event.
+  {
+    static uint32_t ghost_bust_at = 0;
+    if (last_activity_ms > ghost_bust_at &&
+        millis() - last_activity_ms > 1200) {
+      ghost_bust_at = last_activity_ms;
+      deck_screen_ghost_bust();
+    }
   }
 
   delay(5);

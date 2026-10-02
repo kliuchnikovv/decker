@@ -66,8 +66,8 @@ void launcher_render()
 void launcher_key(uint8_t k)
 {
   int n_apps = (int)deck_app_list().size();
-  if (k == KEY_UP)   launcher_sel = (launcher_sel - 1 + n_apps) % n_apps;
-  if (k == KEY_DOWN) launcher_sel = (launcher_sel + 1) % n_apps;
+  if (k == KEY_UP   || k == KEY_WHEEL_UP)   launcher_sel = (launcher_sel - 1 + n_apps) % n_apps;
+  if (k == KEY_DOWN || k == KEY_WHEEL_DOWN) launcher_sel = (launcher_sel + 1) % n_apps;
   if (k == KEY_ENTER) {
     current_app = launcher_sel;
     deck_app_list()[current_app]->enter();

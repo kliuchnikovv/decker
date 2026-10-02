@@ -62,6 +62,10 @@ static constexpr uint8_t KEY_LEFT  = 0xB4;
 static constexpr uint8_t KEY_UP    = 0xB5;
 static constexpr uint8_t KEY_DOWN  = 0xB6;
 static constexpr uint8_t KEY_RIGHT = 0xB7;
+// Synthesised by wheel.cpp; core dispatches these instead of KEY_UP/KEY_DOWN
+// so apps can tell rotation from arrow keypresses (see deck::K_WHEEL_UP).
+static constexpr uint8_t KEY_WHEEL_UP   = 0xB8;
+static constexpr uint8_t KEY_WHEEL_DOWN = 0xB9;
 static constexpr uint32_t KEY_DBL_MS = 350;
 
 // ---------------------------------------------------------------------------
@@ -73,6 +77,7 @@ void deck_loop();
 // screen.cpp
 void deck_screen_begin();   // lcd.begin() + deck::u8g2 = lcd.getU8g2()
 void deck_screen_set_theme(bool dark);   // panel-wide inversion: dark = default look
+void deck_screen_ghost_bust();           // periodic full-panel pixel refresh (ST7305 ghosts)
 
 // status_bar.cpp — shared drawing helpers
 namespace deck {

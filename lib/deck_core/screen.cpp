@@ -20,3 +20,22 @@ void deck_screen_set_theme(bool dark)
 {
   lcd.setInvert(dark);
 }
+
+// Ghost buster. ST7305 is a reflective bistable LCD — on burst-updated regions
+// (fast scroll, lots of per-row changes) pixels don't fully flip and leave
+// faded leftovers from previous frames. Toggling panel inversion forces every
+// pixel to transition twice end-to-end, which refreshes the whole screen and
+// clears ghost pixels. Delays are short enough (~60ms total) to be invisible
+// as a user-perceivable "flash" between normal frames. Called periodically
+// from the core render loop (see deck_loop).
+void deck_screen_ghost_bust()
+{
+  // Only way to actually clear ST7305 ghosts is to force every pixel through
+  // the opposite state and back — a brief panel-wide inversion flash. Caller
+  // (deck_loop) rate-limits this to idle moments so the flash lands AFTER a
+  // scroll/typing burst finishes, not during.
+  bool dark = deck::theme_is_dark();
+  lcd.setInvert(!dark);
+  delay(25);
+  lcd.setInvert(dark);
+}

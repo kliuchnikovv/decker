@@ -847,8 +847,8 @@ bool settings_key(uint8_t k)
 {
   switch (ss) {
     case SS_MAIN:
-      if (k == KEY_UP)   { main_sel = (main_sel - 1 + SS_MAIN_N) % SS_MAIN_N; return true; }
-      if (k == KEY_DOWN) { main_sel = (main_sel + 1) % SS_MAIN_N; return true; }
+      if ((k == KEY_UP || k == KEY_WHEEL_UP))   { main_sel = (main_sel - 1 + SS_MAIN_N) % SS_MAIN_N; return true; }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN)) { main_sel = (main_sel + 1) % SS_MAIN_N; return true; }
       if (k == KEY_ENTER) {
         switch (main_sel) {
           case 0: network_sel = 0; ss = SS_NETWORK; return true;
@@ -861,8 +861,8 @@ bool settings_key(uint8_t k)
       }
       return false;                              // Esc → launcher
     case SS_NETWORK:
-      if (k == KEY_UP)   { network_sel = (network_sel - 1 + SS_NETWORK_N) % SS_NETWORK_N; return true; }
-      if (k == KEY_DOWN) { network_sel = (network_sel + 1) % SS_NETWORK_N; return true; }
+      if ((k == KEY_UP || k == KEY_WHEEL_UP))   { network_sel = (network_sel - 1 + SS_NETWORK_N) % SS_NETWORK_N; return true; }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN)) { network_sel = (network_sel + 1) % SS_NETWORK_N; return true; }
       if (k == KEY_ENTER) {
         switch (network_sel) {
           case 0: wifi_sel = 0;    ss = SS_WIFI; return true;
@@ -873,13 +873,13 @@ bool settings_key(uint8_t k)
       if (k == CK_ESC) { ss = SS_MAIN; }
       return true;
     case SS_ABOUT:
-      if (k == KEY_UP)   { if (about_scroll > 0) about_scroll--; return true; }
-      if (k == KEY_DOWN) { about_scroll++; return true; }   // clamped in the renderer
+      if ((k == KEY_UP || k == KEY_WHEEL_UP))   { if (about_scroll > 0) about_scroll--; return true; }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN)) { about_scroll++; return true; }   // clamped in the renderer
       if (k == CK_ESC)   { ss = SS_MAIN; }
       return true;
     case SS_SYSTEM:
-      if (k == KEY_UP)   { system_sel = (system_sel - 1 + SS_SYSTEM_N) % SS_SYSTEM_N; return true; }
-      if (k == KEY_DOWN) { system_sel = (system_sel + 1) % SS_SYSTEM_N; return true; }
+      if ((k == KEY_UP || k == KEY_WHEEL_UP))   { system_sel = (system_sel - 1 + SS_SYSTEM_N) % SS_SYSTEM_N; return true; }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN)) { system_sel = (system_sel + 1) % SS_SYSTEM_N; return true; }
       if (k == KEY_ENTER) {
         switch (system_sel) {
           case 0: ss = SS_SENSORS; return true;
@@ -890,8 +890,8 @@ bool settings_key(uint8_t k)
       if (k == CK_ESC) { ss = SS_MAIN; }
       return true;
     case SS_SCREEN:
-      if (k == KEY_UP)   { screen_sel = (screen_sel - 1 + SS_SCREEN_N) % SS_SCREEN_N; return true; }
-      if (k == KEY_DOWN) { screen_sel = (screen_sel + 1) % SS_SCREEN_N; return true; }
+      if ((k == KEY_UP || k == KEY_WHEEL_UP))   { screen_sel = (screen_sel - 1 + SS_SCREEN_N) % SS_SCREEN_N; return true; }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN)) { screen_sel = (screen_sel + 1) % SS_SCREEN_N; return true; }
       if (k == KEY_ENTER) {
         switch (screen_sel) {
           case 0: theme_saved = theme_dark; ss = SS_THEME; return true;
@@ -912,8 +912,8 @@ bool settings_key(uint8_t k)
       return true;
     case SS_THEME:
       // Up = Dark (top row), Down = Light — apply live so it previews instantly.
-      if (k == KEY_UP   && !theme_dark) { theme_dark = true;  theme_apply(); }
-      if (k == KEY_DOWN &&  theme_dark) { theme_dark = false; theme_apply(); }
+      if ((k == KEY_UP || k == KEY_WHEEL_UP)   && !theme_dark) { theme_dark = true;  theme_apply(); }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN) &&  theme_dark) { theme_dark = false; theme_apply(); }
       if (k == KEY_ENTER) { theme_save(); ss = SS_SCREEN; }
       if (k == CK_ESC)    { theme_dark = theme_saved; theme_apply(); ss = SS_SCREEN; }
       return true;
@@ -937,7 +937,7 @@ bool settings_key(uint8_t k)
       return true;
     }
     case SS_SOUND:
-      if (k == KEY_UP || k == KEY_DOWN) { sound_sel ^= 1; return true; }
+      if ((k == KEY_UP || k == KEY_WHEEL_UP) || (k == KEY_DOWN || k == KEY_WHEEL_DOWN)) { sound_sel ^= 1; return true; }
       if (sound_sel == 0) {                       // Enabled toggle
         if (k == KEY_LEFT || k == KEY_RIGHT) { audio_set_enabled(!audio_enabled()); return true; }
       } else {                                    // Volume +/- 10
@@ -948,20 +948,20 @@ bool settings_key(uint8_t k)
       if (k == CK_ESC) { ss = SS_MAIN; return true; }
       return true;
     case SS_TZ:
-      if (k == KEY_UP   && tz_sel > 0)        tz_sel--;
-      if (k == KEY_DOWN && tz_sel < TZ_N - 1) tz_sel++;
+      if ((k == KEY_UP || k == KEY_WHEEL_UP)   && tz_sel > 0)        tz_sel--;
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN) && tz_sel < TZ_N - 1) tz_sel++;
       if (k == KEY_ENTER) { tz_apply(tz_sel); tz_save(); ss = SS_SYSTEM; }
       if (k == CK_ESC)   { ss = SS_SYSTEM; }
       return true;
     case SS_FONT:
-      if (k == KEY_UP   && term_font_sel > 0)               term_font_sel--;
-      if (k == KEY_DOWN && term_font_sel < TERM_FONT_N - 1) term_font_sel++;
+      if ((k == KEY_UP || k == KEY_WHEEL_UP)   && term_font_sel > 0)               term_font_sel--;
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN) && term_font_sel < TERM_FONT_N - 1) term_font_sel++;
       if (k == KEY_ENTER) { term_font_save(); deck_fire_term_font_cb(); ss = SS_SCREEN; }
       if (k == CK_ESC)   { ss = SS_SCREEN; }
       return true;
     case SS_WIFI:
-      if (k == KEY_UP)   { wifi_sel = (wifi_sel - 1 + SS_WIFI_N) % SS_WIFI_N; }
-      if (k == KEY_DOWN) { wifi_sel = (wifi_sel + 1) % SS_WIFI_N; }
+      if ((k == KEY_UP || k == KEY_WHEEL_UP))   { wifi_sel = (wifi_sel - 1 + SS_WIFI_N) % SS_WIFI_N; }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN)) { wifi_sel = (wifi_sel + 1) % SS_WIFI_N; }
       if (k == KEY_ENTER) {
         if (wifi_sel == 0) start_scan();
         else if (wifi_sel == 1) { known_sel = 0; ss = SS_KNOWN; }
@@ -987,8 +987,8 @@ bool settings_key(uint8_t k)
       }
       return true;
     case SS_KNOWN:
-      if (k == KEY_UP && known_sel > 0) { known_sel--; }
-      if (k == KEY_DOWN && known_sel < known_count - 1) { known_sel++; }
+      if ((k == KEY_UP || k == KEY_WHEEL_UP) && known_sel > 0) { known_sel--; }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN) && known_sel < known_count - 1) { known_sel++; }
       if ((k == KEY_BKSP || k == 0x7F) && known_count > 0) {
         String was = known[known_sel].ssid;
         wifi_remove(known_sel);
@@ -1004,8 +1004,8 @@ bool settings_key(uint8_t k)
       return true;
     case SS_PICK: {
       int n = WiFi.scanComplete();
-      if (k == KEY_UP && scan_pick > 0) { scan_pick--; }
-      if (k == KEY_DOWN && n > 0 && scan_pick < n - 1) { scan_pick++; }
+      if ((k == KEY_UP || k == KEY_WHEEL_UP) && scan_pick > 0) { scan_pick--; }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN) && n > 0 && scan_pick < n - 1) { scan_pick++; }
       if (k == KEY_ENTER && n > 0) {
         pending_ssid = WiFi.SSID(scan_pick);
         int ki = wifi_known_index(pending_ssid);
@@ -1043,8 +1043,8 @@ bool settings_key(uint8_t k)
       if (k == KEY_ENTER || k == CK_ESC) { ss = SS_WIFI; }
       return true;
     case SS_BT:
-      if (k == KEY_UP)   { bt_menu_sel = (bt_menu_sel - 1 + SS_BT_N) % SS_BT_N; }
-      if (k == KEY_DOWN) { bt_menu_sel = (bt_menu_sel + 1) % SS_BT_N; }
+      if ((k == KEY_UP || k == KEY_WHEEL_UP))   { bt_menu_sel = (bt_menu_sel - 1 + SS_BT_N) % SS_BT_N; }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN)) { bt_menu_sel = (bt_menu_sel + 1) % SS_BT_N; }
       if (k == KEY_ENTER) {
         if (bt_menu_sel == 0) {                 // edit device name
           bt_name_input = bt_devname; ss = SS_BT_NAME;
