@@ -221,7 +221,7 @@ void deck_loop()
   uint32_t idle = millis() - last_activity_ms;
   if (pwr_light_s && idle > (uint32_t)pwr_light_s * 1000) enter_light_sleep();
 
-  if (millis() - last_render_ms > 200) {
+  if (millis() - last_render_ms > 1000) {
     last_render_ms = millis();
     dirty = true;
   }

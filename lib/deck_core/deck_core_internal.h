@@ -213,3 +213,4 @@ void launcher_key(uint8_t k);
 // so every existing app inherits wheel support without touching handle_key.
 void wheel_begin();
 bool wheel_poll(int8_t *out_delta, bool *out_click);
+
