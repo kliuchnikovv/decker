@@ -24,10 +24,22 @@
 #define CARDKB_ADDR 0x5F
 #define SHTC3_ADDR 0x70
 
+// Scroll wheel (carotoe M5-Scroll clone) on a SECOND I2C bus. The wheel's
+// I2C address (0x40) collides with the on-board ES7210 mic ADC on the primary
+// bus, so it must be wired to free GPIOs on the pin-header. Pins 1/2 chosen
+// as the lowest free ADC-capable pair (avoid GPIO3 — strapping/JTAG source).
+// Solder wheel: VCC->3V3, GND->GND, SDA->GPIO1, SCL->GPIO2.
+#define WHEEL_SDA_PIN 1
+#define WHEEL_SCL_PIN 2
+#define WHEEL_ADDR    0x40
+
 // Battery sense on GPIO4 (ADC1_CH3): VBAT-[R21 200k]-GPIO4-[R23 100k]-GND => /3.
 #define PIN_BAT_ADC 4
-// Side button Key4 on GPIO18 (active-low, hw pull-up); sleep/wake button.
-#define PIN_WAKE_BTN 18
+// Board buttons (active-low, hw pull-up). BOOT=GPIO0 drives light sleep +
+// wake; KEY=GPIO18 is the in-session dictation trigger. (PWR is a hardware
+// power latch, not a firmware GPIO.)
+#define PIN_SLEEP_BTN   0    // BOOT button
+#define PIN_DICTATE_BTN 18   // KEY button
 
 // Audio (Waveshare RLCD-4.2): ES8311 DAC on shared I2C, I2S TX to speaker via PA.
 #define I2S_MCLK_PIN 16
@@ -37,6 +49,7 @@
 #define I2S_DIN_PIN  10   // <- ES7210 (mics); unused in this phase
 #define PA_EN_PIN    46   // amplifier enable, high = on
 #define ES8311_ADDR  0x18
+#define ES7210_ADDR  0x40   // 4-ch mic ADC (fallback 0x42)
 
 // ---------------------------------------------------------------------------
 // key bindings (verbatim names from the pre-split main.cpp; distinct from the
@@ -49,6 +62,10 @@ static constexpr uint8_t KEY_LEFT  = 0xB4;
 static constexpr uint8_t KEY_UP    = 0xB5;
 static constexpr uint8_t KEY_DOWN  = 0xB6;
 static constexpr uint8_t KEY_RIGHT = 0xB7;
+// Synthesised by wheel.cpp; core dispatches these instead of KEY_UP/KEY_DOWN
+// so apps can tell rotation from arrow keypresses (see deck::K_WHEEL_UP).
+static constexpr uint8_t KEY_WHEEL_UP   = 0xB8;
+static constexpr uint8_t KEY_WHEEL_DOWN = 0xB9;
 static constexpr uint32_t KEY_DBL_MS = 350;
 
 // ---------------------------------------------------------------------------
@@ -60,6 +77,29 @@ void deck_loop();
 // screen.cpp
 void deck_screen_begin();   // lcd.begin() + deck::u8g2 = lcd.getU8g2()
 void deck_screen_set_theme(bool dark);   // panel-wide inversion: dark = default look
+void deck_screen_ghost_bust();           // periodic full-panel pixel refresh (ST7305 ghosts)
+
+// status_bar.cpp — shared drawing helpers
+namespace deck {
+  // VPN mark: a drawn shield (12x14 from top-left x,top). filled = tunnel up,
+  // outline = idle. Honours the current draw colour. Replaces the fa-lock glyph.
+  void draw_vpn_shield(int x, int top, bool filled);
+}
+// Sentinel icon code for menu rows that should render the shield primitive
+// instead of a font glyph (draw_menu_row special-cases it).
+static constexpr uint16_t ICON_VPN_SHIELD = 0xFFFE;
+
+// mascot.cpp — animated Claude-style cat (sitting, tail up). Draws into the
+// current buffer at top-left (x,top); picks its animation frame from millis().
+namespace deck {
+  void draw_mascot(int x, int top);
+  constexpr int MASCOT_W = 48, MASCOT_H = 48;
+  // catsleep.cpp — the lying "sleep" cat shown around light sleep. enter() plays
+  // the falling-asleep transition and leaves the rest frame on the panel; wake()
+  // plays the startle on resume. Both are blocking (they own sendBuffer + delay).
+  void sleep_anim_enter();
+  void sleep_anim_wake();
+}
 
 // input.cpp — sticky modifier state (read-write; deck::ctrl_armed()/shift_armed()
 // in the public header are the read-only accessors apps get).
@@ -146,7 +186,6 @@ extern bool audio_ok;
 
 // core_main.cpp — power/sleep config + idle tracking (Settings edits these)
 extern uint16_t pwr_light_s;      // idle secs -> light sleep (0 = disabled)
-extern uint16_t pwr_deep_s;       // idle secs -> deep sleep  (0 = disabled)
 extern uint32_t last_activity_ms; // reset on any key / button press
 void pwr_cfg_load();
 void pwr_cfg_save();
@@ -166,3 +205,12 @@ extern int launcher_sel;
 extern int current_app;
 void launcher_render();
 void launcher_key(uint8_t k);
+
+// wheel.cpp — I2C scroll wheel on a secondary bus (Wire1). wheel_begin()
+// probes the chip and silently no-ops if absent (fine before hardware is
+// wired). wheel_poll() returns true when a rotation step or click happened;
+// core_main dispatches steps as synthetic K_UP/K_DOWN and clicks as K_ENTER
+// so every existing app inherits wheel support without touching handle_key.
+void wheel_begin();
+bool wheel_poll(int8_t *out_delta, bool *out_click);
+

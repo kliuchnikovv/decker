@@ -53,7 +53,15 @@ namespace deck {
 
   // ---- keyboard ----
   enum Key : uint8_t { K_ENTER=0x0D, K_BKSP=0x08, K_ESC=0x1B,
-                       K_LEFT=0xB4, K_UP=0xB5, K_DOWN=0xB6, K_RIGHT=0xB7, K_TAB=0x09 };
+                       K_LEFT=0xB4, K_UP=0xB5, K_DOWN=0xB6, K_RIGHT=0xB7, K_TAB=0x09,
+                       // Synthesised by the scroll-wheel driver (wheel.cpp).
+                       // Apps that don't care about the source treat them as
+                       // K_UP/K_DOWN — a single `case` line does the alias.
+                       // Apps that want distinct scroll behaviour (e.g. app-ssh
+                       // scrolls its history instead of sending arrows) handle
+                       // them separately.
+                       K_WHEEL_UP=0xB8, K_WHEEL_DOWN=0xB9,
+                       K_DICTATE=0x8D };  // synthetic: KEY button press (in-session voice)
   bool ctrl_armed();
   bool shift_armed();
   void ctrl_arm(bool v);    // apps outside the sticky-modifier owner (input.cpp)
@@ -92,6 +100,7 @@ namespace deck {
   void   ble_release(uint8_t k);
   bool   ble_enabled();         // Settings master toggle state
   bool   ble_active();          // radio is actually up right now
+  const char *ble_name();       // advertised device name (Settings > Bluetooth)
   // HID key codes re-exported from BleKeyboard.h (authoritative values, no
   // drift — ble.cpp is the only TU that includes BleKeyboard.h).
   extern const uint8_t BK_LCTRL, BK_LSHIFT, BK_ESC, BK_TAB, BK_RETURN,
@@ -106,6 +115,61 @@ namespace deck {
   void audio_set_volume(int pct);    // 0..100
   int  audio_volume();
   bool audio_available();            // ES8311 detected & inited
+  bool audio_capture_available();    // ES7210 mic ADC detected
+  // Mic capture (mono 16 kHz / 16-bit into a PSRAM buffer). Non-blocking start;
+  // a task drains I2S RX until stop or the 30 s cap. Beep output is suppressed
+  // while capturing (shared I2S port).
+  bool   audio_capture_start();
+  bool   audio_capture_active();
+  size_t audio_capture_stop();       // stop; returns #samples captured
+  size_t audio_captured_samples();
+  const int16_t* audio_capture_data();
+
+  // ---- device control / diagnostics (for the Terminal console app) ----
+  // Battery snapshot (uncalibrated; see battery.cpp).
+  int  bat_percent();                // 0..100, -1 before first sample
+  int  bat_millivolts();
+  bool bat_is_charging();            // best-effort heuristic
+  // Environment (SHTC3). Triggers a fresh blocking read (~15ms). Returns false
+  // if the sensor did not answer; *tempC / *rh are set on success.
+  bool env_read(float *tempC, float *rh);
+  // Theme (panel inversion). dark = default look.
+  bool theme_is_dark();
+  void set_theme_dark(bool dark);    // applies live + persists
+  // Terminal font selection (shared with Settings -> Screen -> Font).
+  int  term_font_count();
+  int  term_font_index();
+  void set_term_font(int idx);       // clamps, persists, fires the reflow cb
+  // VPN (Tailscale) master toggle. Mirrors Settings -> Network -> Tailscale.
+  void vpn_set_enabled(bool on);
+
+  // ---- SSH session bridge (opaque; deck_core stays libssh-agnostic) ----
+  // app-ssh publishes its live ssh_session here so other apps (e.g. app-audio-stt
+  // opening a second exec channel) can reach it without touching app-ssh's
+  // internals. The pointer is an ssh_session cast to void*; nullptr = no session.
+  void  ssh_set_active_session(void *s);
+  void *ssh_active_session();
+  // Write bytes to the live interactive shell channel (keystroke injection).
+  // app-ssh installs the writer; other apps call ssh_send_input.
+  void  ssh_register_input_writer(void (*fn)(const char *, size_t));
+  void  ssh_send_input(const char *s, size_t n);
+
+  // Transport-agnostic "is a shell live" flag (true for both raw-SSH and mosh),
+  // for apps that need to know a session exists (ssh_active_session() is null on
+  // mosh). app-ssh maintains it.
+  void  ssh_set_shell_active(bool on);
+  bool  ssh_shell_active();
+
+  // Run a one-shot command on the connected host with stdin/stdout capture
+  // (e.g. deck-stt for speech-to-text). app-ssh implements it by opening a fresh
+  // short-lived SSH connection using the active connection's creds + routing
+  // (tunnel for tailnet), so it works over mosh too. Blocks for the round-trip —
+  // call it from a dedicated big-stack task, not the render loop. Writes at most
+  // out_cap-1 bytes + NUL to `out`; returns true on a non-empty result.
+  void  ssh_register_exec_capture(bool (*fn)(const char *cmd, const uint8_t *in,
+                                             size_t in_len, char *out, size_t out_cap));
+  bool  ssh_exec_capture(const char *cmd, const uint8_t *in, size_t in_len,
+                         char *out, size_t out_cap);
 }
 
 extern "C" const uint8_t u8g2_font_nerd15_tf[];

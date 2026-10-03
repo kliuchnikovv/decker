@@ -3,3 +3,10 @@
 .DS_Store
 files.zip
 *.orig
+
+# Visual brainstorming companion (superpowers)
+.superpowers/
+
+# git worktrees (SDD isolation)
+.worktrees/
+c6-sniffer/sdkconfig.c6

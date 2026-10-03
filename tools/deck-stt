@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# deck-stt — read a mono / 16 kHz / 16-bit WAV on stdin, print the transcript
+# on stdout (one line). Used by the deck's app-audio-stt over an SSH exec
+# channel: the deck streams a recorded clip in, whisper.cpp transcribes, the
+# text comes back out.
+#
+# Debug offline:  cat clip.wav | deck-stt
+set -euo pipefail
+
+# The SSH exec channel runs a non-login shell without Homebrew on PATH, so make
+# whisper-cli (and friends) findable regardless of how we were invoked.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+
+MODEL="${DECK_STT_MODEL:-$HOME/.local/share/whisper/ggml-base.bin}"
+
+if ! command -v whisper-cli >/dev/null 2>&1; then
+  echo "deck-stt: whisper-cli not found (brew install whisper-cpp)" >&2
+  exit 127
+fi
+if [ ! -f "$MODEL" ]; then
+  echo "deck-stt: model not found: $MODEL" >&2
+  exit 1
+fi
+
+TMP="$(mktemp -t deckstt).wav"
+trap 'rm -f "$TMP"' EXIT
+cat > "$TMP"                         # whisper-cli wants a seekable file, not a pipe
+
+# -nt: no timestamps, -np: no progress/system prints. Transcript goes to stdout;
+# collapse whisper's per-segment lines into a single trimmed line.
+whisper-cli -m "$MODEL" -f "$TMP" -nt -np 2>/dev/null \
+  | tr -d '\r' \
+  | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+  | sed '/^$/d' \
+  | paste -sd' ' -

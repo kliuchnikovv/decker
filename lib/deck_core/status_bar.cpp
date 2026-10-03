@@ -9,6 +9,45 @@ using namespace deck;   // u8g2, SCREEN_W, STATUS_H, ... (avoids per-line qualif
 
 namespace deck {
 
+// Shield VPN mark (see deck_core_internal.h): a heraldic shield — rounded top
+// shoulders, sides curving in to a point — with a check emblem ("secured").
+// 13x15. filled = tunnel up (solid shield, knocked-out check); else outline +
+// inked check. Uses the current draw colour, so it inverts correctly on a
+// selected (highlighted) menu row.
+void draw_vpn_shield(int x, int top, bool filled)
+{
+  // half-width per row: widest at the shoulders, tapering to a point.
+  static const int8_t hw[15] = {4,5,6,6,6,6,6,6,5,5,4,3,3,2,0};
+  const int cx = x + 6;
+  const uint8_t fg = u8g2->getDrawColor();
+  const uint8_t bg = fg ? 0 : 1;
+
+  if (filled) {
+    for (int r = 0; r < 15; r++)
+      u8g2->drawHLine(cx - hw[r], top + r, 2 * hw[r] + 1);
+  } else {
+    u8g2->drawHLine(cx - hw[0], top, 2 * hw[0] + 1);           // top cap
+    for (int r = 1; r < 15; r++) {                             // side edges
+      u8g2->drawPixel(cx - hw[r], top + r);
+      u8g2->drawPixel(cx + hw[r], top + r);
+      // fill the horizontal step between adjacent rows so the outline is closed
+      int d = hw[r - 1] - hw[r];
+      if (d > 0) {
+        u8g2->drawHLine(cx - hw[r - 1], top + r, d);
+        u8g2->drawHLine(cx + hw[r] + 1, top + r, d);
+      }
+    }
+  }
+
+  // Check emblem, two strokes, drawn 2px thick for legibility.
+  u8g2->setDrawColor(filled ? bg : fg);
+  for (int dy = 0; dy < 2; dy++) {
+    u8g2->drawLine(cx - 3, top + 6 + dy, cx - 1, top + 8 + dy);
+    u8g2->drawLine(cx - 1, top + 8 + dy, cx + 3, top + 4 + dy);
+  }
+  u8g2->setDrawColor(fg);
+}
+
 void draw_status_bar()
 {
   u8g2->setDrawColor(1);
@@ -46,11 +85,10 @@ void draw_status_bar()
     if (ble_connected()) u8g2->drawFrame(lx - 1, 1, slot + 2, STATUS_H - 2);
     lx += slot + 4;
   }
-  // Tailscale (VPN) lock glyph, when the tunnel is up.
+  // Tailscale (VPN) shield, when the tunnel is up (filled = active).
   if (ts_up) {
-    u8g2->setFont(u8g2_font_nerd15_tf);
-    u8g2->drawGlyph(lx, 14, 0xF023);
-    lx += 16 + 4;
+    draw_vpn_shield(lx, 2, true);
+    lx += 12 + 6;
   }
 
   // Clock in the centre (only when NTP-synced — epoch > 2020)
@@ -70,8 +108,10 @@ void draw_status_bar()
   // ---- right cluster, drawn right-to-left: [CTRL/SHFT] [CPU/RAM] [NN%] [batt] ----
   int x = SCREEN_W - 2;
 
-  // Battery icon (drawn primitives — robust vs. missing font glyphs; proportional
-  // fill; an animated fill sweeping up means charging).
+  // Battery icon (drawn primitives — robust vs. missing font glyphs). Fully
+  // STATIC: proportional fill always, a small static bolt overlaid when charging,
+  // a static "!" mark when low. No animation/blink — a stale charging guess or an
+  // uncalibrated low reading must never make the icon flash (it did before).
   {
     const int bw = 16, bh = 9, nub = 2;
     int by = (STATUS_H - bh) / 2;
@@ -80,15 +120,26 @@ void draw_status_bar()
     u8g2->drawFrame(bx0, by, bw, bh);
     int inner = bw - 4;
     int pct = (bat_pct < 0) ? 0 : bat_pct;
+    int fw = inner * pct / 100;
+    if (fw > 0) u8g2->drawBox(bx0 + 2, by + 2, fw, bh - 4);
+
     if (bat_charging) {
-      int fw = 1 + (inner - 1) * ((millis() / 250) % 5) / 4;
-      u8g2->drawBox(bx0 + 2, by + 2, fw, bh - 4);
-    } else {
-      int fw = inner * pct / 100;
-      if (fw > 0) u8g2->drawBox(bx0 + 2, by + 2, fw, bh - 4);
-      if (pct <= 10 && (millis() / 500) % 2) u8g2->drawBox(bx0, by, bw, bh);  // low blink
+      // Tiny lightning bolt centred in the body (static). Drawn in inverse so it
+      // shows over the fill: two offset strokes forming a Z/bolt.
+      int cx = bx0 + bw / 2, cy = by + bh / 2;
+      u8g2->setDrawColor(2);                            // XOR: visible on fill or empty
+      u8g2->drawLine(cx + 1, by + 1, cx - 2, cy);
+      u8g2->drawLine(cx - 2, cy, cx + 1, cy);
+      u8g2->drawLine(cx + 1, cy, cx - 2, by + bh - 2);
+      u8g2->setDrawColor(1);
+    } else if (pct <= 10) {
+      // Static low mark: an exclamation dot-and-bar next to the (near-empty) body.
+      int mx = bx0 - 5;
+      u8g2->drawVLine(mx, by + 1, bh - 4);
+      u8g2->drawPixel(mx, by + bh - 2);
     }
     x = bx0 - 4;
+    if (!bat_charging && pct <= 10) x -= 6;            // room for the low mark
   }
 
   // Percent text, left of the icon.

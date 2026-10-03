@@ -20,12 +20,11 @@ static bool btn_ignore_hold = false;
 //   POWER / SLEEP  (config here so Settings can edit it; kept next to loop
 //   because the sleep-entering functions need `dirty` and the render buffer)
 // ---------------------------------------------------------------------------
-// Two-stage idle sleep — the CardKB cannot wake the MCU (no INT line):
+// Idle light sleep — the CardKB cannot wake the MCU (no INT line):
 //   idle > pwr_light_s -> light sleep (state kept, instant resume)
-//   idle > pwr_deep_s  -> deep sleep  (full off, reboots on wake)
-// Wake source for both is the GPIO18 side button; a long-press of it powers off.
+// The GPIO18 side button both enters (short tap) and wakes light sleep. Deep
+// sleep was removed: it was effectively a power-off, which we don't want.
 uint16_t pwr_light_s = 120;      // idle secs -> light sleep (0 = disabled)
-uint16_t pwr_deep_s  = 600;      // idle secs -> deep sleep  (0 = disabled)
 uint32_t last_activity_ms = 0;
 
 void pwr_cfg_load()
@@ -33,7 +32,6 @@ void pwr_cfg_load()
   Preferences prefs;
   prefs.begin("settings", true);
   pwr_light_s = prefs.getUShort("pwr_lt", 120);
-  pwr_deep_s  = prefs.getUShort("pwr_dp", 600);
   prefs.end();
 }
 void pwr_cfg_save()
@@ -41,52 +39,26 @@ void pwr_cfg_save()
   Preferences prefs;
   prefs.begin("settings", false);
   prefs.putUShort("pwr_lt", pwr_light_s);
-  prefs.putUShort("pwr_dp", pwr_deep_s);
   prefs.end();
-}
-
-static void pwr_sleep_note()
-{
-  if (!deck::u8g2) return;
-  deck::u8g2->clearBuffer(); deck::u8g2->setDrawColor(1);
-  deck::u8g2->setFont(u8g2_font_10x20_tf);
-  const char *l1 = "Sleeping";
-  deck::u8g2->drawStr((deck::SCREEN_W - deck::u8g2->getStrWidth(l1)) / 2, 150, l1);
-  deck::u8g2->setFont(u8g2_font_6x13_tf);
-  const char *l2 = "press side button to wake";
-  deck::u8g2->drawStr((deck::SCREEN_W - deck::u8g2->getStrWidth(l2)) / 2, 175, l2);
-  deck::u8g2->sendBuffer();
-}
-
-static void enter_deep_sleep()
-{
-  pwr_sleep_note();
-  delay(80);
-  WiFi.disconnect(true, false);
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_WAKE_BTN, 0);  // wake on button low
-  esp_deep_sleep_start();                                     // never returns; reboots on wake
 }
 
 static void enter_light_sleep()
 {
-  pwr_sleep_note();
-  delay(80);
-  gpio_wakeup_enable((gpio_num_t)PIN_WAKE_BTN, GPIO_INTR_LOW_LEVEL);
+  deck::sleep_anim_enter();     // falling-asleep transition; leaves the rest cat on the panel
+  delay(60);                    // let the final frame latch before the MCU halts
+  gpio_wakeup_enable((gpio_num_t)PIN_SLEEP_BTN, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
-  uint32_t esc = (pwr_deep_s > pwr_light_s) ? (uint32_t)(pwr_deep_s - pwr_light_s) : 0;
-  if (esc) esp_sleep_enable_timer_wakeup((uint64_t)esc * 1000000ULL);
-  esp_light_sleep_start();
-  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-  gpio_wakeup_disable((gpio_num_t)PIN_WAKE_BTN);
-  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-  if (cause == ESP_SLEEP_WAKEUP_TIMER) { enter_deep_sleep(); }  // no button -> power off
-  else { last_activity_ms = millis(); dirty = true; btn_ignore_hold = true; }  // button -> resume
+  esp_light_sleep_start();                        // wakes only on the BOOT button
+  gpio_wakeup_disable((gpio_num_t)PIN_SLEEP_BTN);
+  deck::sleep_anim_wake();      // startle on resume, then hand back to the UI
+  last_activity_ms = millis(); dirty = true; btn_ignore_hold = true;  // resume
 }
 
 static void pwr_begin()
 {
   pwr_cfg_load();
-  pinMode(PIN_WAKE_BTN, INPUT_PULLUP);
+  pinMode(PIN_SLEEP_BTN, INPUT_PULLUP);      // BOOT: sleep
+  pinMode(PIN_DICTATE_BTN, INPUT_PULLUP);    // KEY: dictation
   last_activity_ms = millis();
 }
 
@@ -102,6 +74,8 @@ void deck_setup()
 
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(100000);
+
+  wheel_begin();     // secondary I2C bus for the scroll wheel (no-op if absent)
 
   audio_begin();
 
@@ -150,6 +124,25 @@ void deck_loop()
 
   ts_serial_poll();          // USB-serial provisioning: "ts set authkey=..", "ts on/off/show"
   sysmon_sample();           // CPU-load estimate (self-gated to ~500ms windows)
+
+  // Scroll wheel: synthesize K_UP / K_DOWN per rotation step, K_ENTER on click.
+  // Every existing app already handles those keys — no per-app plumbing needed.
+  // Wheel events skip the CardKB double-tap / auto-repeat tracker so slow turns
+  // don't accidentally arm sticky Ctrl/Shift or trigger 10Hz repeat.
+  {
+    int8_t wd = 0; bool wc = false;
+    if (wheel_poll(&wd, &wc)) {
+      last_activity_ms = millis();
+      repeat_key = 0;                 // any wheel input cancels a synthesised repeat
+      if (wd != 0) {
+        uint8_t synth = (wd < 0) ? KEY_WHEEL_UP : KEY_WHEEL_DOWN;
+        int steps = wd < 0 ? -wd : wd;
+        if (steps > 8) steps = 8;     // clamp bursts so a big flick doesn't hang the UI
+        for (int i = 0; i < steps; i++) dispatch_key(synth);
+      }
+      if (wc) dispatch_key(KEY_ENTER);
+    }
+  }
 
   Wire.requestFrom((uint8_t)CARDKB_ADDR, (uint8_t)1);
   if (Wire.available()) {
@@ -202,33 +195,33 @@ void deck_loop()
     if (bat_pct != prev_pct || bat_charging != prev_chg) dirty = true;
   }
 
-  // KEY side button (GPIO18): short press = light sleep, long-press (>1.5s) = deep
-  // sleep. Same button wakes; the press that woke us is ignored until released.
+  // BOOT button (GPIO0): a tap enters light sleep; the same button wakes, and the
+  // press that woke us is ignored until released. (Deep sleep removed.)
   static uint32_t btn_down_ms = 0;
-  static bool     btn_acted   = false;   // deep-sleep already fired this hold
   {
-    bool down = (digitalRead(PIN_WAKE_BTN) == LOW);
+    bool down = (digitalRead(PIN_SLEEP_BTN) == LOW);
     uint32_t now = millis();
     if (btn_ignore_hold) {
       if (!down) btn_ignore_hold = false;          // wake-press released -> resume normal
-      btn_down_ms = 0; btn_acted = false;
+      btn_down_ms = 0;
     } else if (down) {
-      if (btn_down_ms == 0) { btn_down_ms = now; last_activity_ms = now; btn_acted = false; }
-      else if (!btn_acted && now - btn_down_ms > 1500) { btn_acted = true; enter_deep_sleep(); }
+      if (btn_down_ms == 0) { btn_down_ms = now; last_activity_ms = now; }
     } else if (btn_down_ms != 0) {                  // released
       uint32_t held = now - btn_down_ms;
       btn_down_ms = 0;
-      if (!btn_acted && held > 40) enter_light_sleep();   // short tap = light sleep
-      btn_acted = false;
+      if (held > 40) enter_light_sleep();
     }
   }
 
-  // Idle sleep: deep after the longer timeout, light after the shorter one.
-  uint32_t idle = millis() - last_activity_ms;
-  if (pwr_deep_s && idle > (uint32_t)pwr_deep_s * 1000)        enter_deep_sleep();
-  else if (pwr_light_s && idle > (uint32_t)pwr_light_s * 1000) enter_light_sleep();
+  // KEY button (GPIO18): free for now — dictation (voice STT) is disabled pending
+  // a lighter transport (the SSH-exec approach exhausted RAM alongside mosh).
+  // Intentionally not wired to anything, so a press does nothing (no stray key).
 
-  if (millis() - last_render_ms > 200) {
+  // Idle sleep: light sleep after the timeout.
+  uint32_t idle = millis() - last_activity_ms;
+  if (pwr_light_s && idle > (uint32_t)pwr_light_s * 1000) enter_light_sleep();
+
+  if (millis() - last_render_ms > 1000) {
     last_render_ms = millis();
     dirty = true;
   }
@@ -237,6 +230,19 @@ void deck_loop()
     dirty = false;
     if (current_app < 0) launcher_render();
     else                 deck_app_list()[current_app]->render();
+  }
+
+  // ST7305 ghost-buster. The only clearing method that actually works is a
+  // panel-wide inversion flash — ugly if it fires DURING a scroll. Fire it
+  // ONCE per activity burst, after things have settled (~1.2s since the last
+  // keypress / wheel tick). last_activity_ms is updated by every input event.
+  {
+    static uint32_t ghost_bust_at = 0;
+    if (last_activity_ms > ghost_bust_at &&
+        millis() - last_activity_ms > 1200) {
+      ghost_bust_at = last_activity_ms;
+      deck_screen_ghost_bust();
+    }
   }
 
   delay(5);

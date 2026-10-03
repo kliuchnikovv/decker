@@ -28,13 +28,15 @@ void launcher_render()
   u8g2->setFont(u8g2_font_logisoso28_tr);
   {
     const char *title = "Decker";
-    int tw = u8g2->getStrWidth(title);
-    // Zone between status bar (y=18) and divider — center vertically & horizontally.
+    // Title left-aligned; the mascot sits in the right of the header zone.
     int zone_top = 18, zone_bot = 62;
     int ascent = u8g2->getAscent();
     int baseline = (zone_top + zone_bot + ascent) / 2;
-    u8g2->drawStr((SCREEN_W - tw) / 2, baseline, title);
+    u8g2->drawStr(LEFT_PAD + 6, baseline, title);
   }
+  // Animated mascot in the right of the header zone (status bar ends at 18,
+  // divider at 64 — the cat sits between them, feet resting on the divider).
+  deck::draw_mascot(SCREEN_W - deck::MASCOT_W - 12, 16);
   u8g2->drawHLine(0, 64, SCREEN_W);
   int y = 96;
   int row_h = 44;
@@ -64,8 +66,8 @@ void launcher_render()
 void launcher_key(uint8_t k)
 {
   int n_apps = (int)deck_app_list().size();
-  if (k == KEY_UP)   launcher_sel = (launcher_sel - 1 + n_apps) % n_apps;
-  if (k == KEY_DOWN) launcher_sel = (launcher_sel + 1) % n_apps;
+  if (k == KEY_UP   || k == KEY_WHEEL_UP)   launcher_sel = (launcher_sel - 1 + n_apps) % n_apps;
+  if (k == KEY_DOWN || k == KEY_WHEEL_DOWN) launcher_sel = (launcher_sel + 1) % n_apps;
   if (k == KEY_ENTER) {
     current_app = launcher_sel;
     deck_app_list()[current_app]->enter();

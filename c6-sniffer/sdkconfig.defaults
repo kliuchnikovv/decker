@@ -1,0 +1,7 @@
+CONFIG_IEEE802154_ENABLED=y
+# Board has 4MB flash (not the devkitc-1 default 8MB) -> fixes boot assert.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# Console on USB-Serial-JTAG: ESP-IDF boot logs / panics are readable on the
+# C6's USB port (natural for a USB devkit; used to diagnose the boot-loop).
+# Data output stays on UART1/GPIO5 (uart_line), separate from this console.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
