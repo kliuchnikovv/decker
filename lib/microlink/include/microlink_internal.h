@@ -51,13 +51,22 @@ extern "C" {
 #define ML_TASK_DERP_TX_PRIO    5
 #define ML_TASK_DERP_TX_CORE    0
 
+/* Single-core targets (ESP32-C6/C3/H2) have no core 1; pinning a task to
+ * core 1 makes xTaskCreatePinnedToCore() assert -> SW_CPU reset -> reboot
+ * loop. Use core 0 there, core 1 (APP_CPU) on dual-core. */
+#if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
+#define ML_TASK_SECONDARY_CORE  0
+#else
+#define ML_TASK_SECONDARY_CORE  1
+#endif
+
 #define ML_TASK_COORD_STACK     (12 * 1024)
 #define ML_TASK_COORD_PRIO      5
-#define ML_TASK_COORD_CORE      1
+#define ML_TASK_COORD_CORE      ML_TASK_SECONDARY_CORE
 
 #define ML_TASK_WG_MGR_STACK    (8 * 1024)
 #define ML_TASK_WG_MGR_PRIO     7
-#define ML_TASK_WG_MGR_CORE     1
+#define ML_TASK_WG_MGR_CORE     ML_TASK_SECONDARY_CORE
 
 /* Queue depths */
 #define ML_DERP_TX_QUEUE_DEPTH  16
