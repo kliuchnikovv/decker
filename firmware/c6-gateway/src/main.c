@@ -1,126 +1,92 @@
-// Phase 2 Task 1: C6 network-gateway firmware (productized from the Phase-1
-// bringup/c6-eppp-nat spike) with an NVS boot-mode dispatch.
+// Phase 2: C6 network-gateway firmware. NVS boot-mode dispatch; in gateway
+// mode: NVS-backed WiFi autoconnect (c6_wifi) -> eppp PPP server over SPI ->
+// NAPT. (Task 5 adds MicroLink + the 100.x route.)
 //
-// Acceptance (build-and-observe, not a unit test):
+// Acceptance (build-and-observe):
 //   PASS = (a) `pio run -e c6-gateway` builds for esp32c6 / 4MB;
-//          (b) boots without a reboot-loop (Unicore app, rst count 0);
-//          (c) with empty NVS it starts in C6_MODE_GATEWAY and logs
-//              "mode=gateway";
-//          (d) WiFi STA + eppp PPP server + NAPT come up as in Phase-1
-//              (no regression of the gateway path).
-//
-// gateway_run() holds the Phase-1 gateway path verbatim (WiFi STA uplink ->
-// eppp_listen PPP server over SPI -> NAPT). WiFi creds still come from
-// secrets.h here; Task 2 replaces that with an NVS-backed WiFi store.
+//          (b) boots without a reboot-loop;
+//          (c) empty NVS -> C6_MODE_GATEWAY (default), "mode=gateway";
+//          (d) a provisioned network autoconnects (no secrets.h needed) and the
+//              eppp server + NAPT come up; wrong creds -> retry, gateway alive.
 #include <string.h>
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/event_groups.h"
 #include "esp_log.h"
-#include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "nvs_flash.h"
+#include "esp_console.h"
 #include "driver/spi_common.h"
 #include "eppp_link.h"
-#include "ping/ping_sock.h"
-#include "lwip/ip_addr.h"
 #include "c6_mode.h"
-#include "secrets.h"   // gitignored: WIFI_SSID / WIFI_PASS (Task 2 removes this)
+#include "c6_wifi.h"
 
 static const char *TAG = "c6-gw";
 
-static esp_netif_t *s_sta_netif;
-static EventGroupHandle_t s_ping_eg;
-#define PING_DONE_BIT BIT0
-
-static void on_ping_end(esp_ping_handle_t h, void *args)
-{
-    uint32_t recv = 0, req = 0, t_ms = 0;
-    esp_ping_get_profile(h, ESP_PING_PROF_REPLY, &recv, sizeof(recv));
-    esp_ping_get_profile(h, ESP_PING_PROF_REQUEST, &req, sizeof(req));
-    esp_ping_get_profile(h, ESP_PING_PROF_DURATION, &t_ms, sizeof(t_ms));
-    ESP_LOGI(TAG, "[self] ping 8.8.8.8: %u/%u replies in %u ms -> %s",
-             (unsigned)recv, (unsigned)req, (unsigned)t_ms, recv ? "C6_UPLINK_OK" : "C6_UPLINK_FAIL");
-    xEventGroupSetBits(s_ping_eg, PING_DONE_BIT);
-}
-
-static void c6_self_ping(void)
-{
-    s_ping_eg = xEventGroupCreate();
-    ip_addr_t target = {};
-    ipaddr_aton("8.8.8.8", &target);
-    esp_ping_config_t pc = ESP_PING_DEFAULT_CONFIG();
-    pc.target_addr = target;
-    pc.count = 4;
-    esp_ping_callbacks_t cbs = { .cb_args = NULL, .on_ping_success = NULL,
-                                 .on_ping_timeout = NULL, .on_ping_end = on_ping_end };
-    esp_ping_handle_t h = NULL;
-    if (esp_ping_new_session(&pc, &cbs, &h) == ESP_OK) {
-        esp_ping_start(h);
-        xEventGroupWaitBits(s_ping_eg, PING_DONE_BIT, pdTRUE, pdTRUE, pdMS_TO_TICKS(15000));
-        esp_ping_delete_session(h);
-    } else {
-        ESP_LOGE(TAG, "[self] ping session create failed");
-    }
-}
-
-// C6-side SPI slave pins (free GPIO0-23; avoid strapping 4/5/8/9/15 & USB 12/13).
-// Same GPIO numbers as the S3 master (pin-to-pin wiring) — final deck wiring is
-// re-picked in Phase-3 Task 4:
-//   SCLK 18, MOSI 19, MISO 20, CS 21 (S3 side uses 17), HS/INTR 3.
+// S3<->C6 SPI link pins (same GPIO numbers as the S3 master; final deck wiring
+// is re-picked in Phase-3 Task 4): SCLK 18, MOSI 19, MISO 20, CS 21, HS/INTR 3.
 #define LINK_SPI_HOST   SPI2_HOST
 #define C6_SCLK         18
 #define C6_MOSI         19
 #define C6_MISO         20
-#define C6_CS           21   // S3 master drives CS on its GPIO17 (pin 17 not broken out on C6)
+#define C6_CS           21   // S3 master drives CS on its GPIO17 (17 not broken out on C6)
 #define C6_INTR          3   // handshake/data-ready, C6 -> S3
 
-static EventGroupHandle_t s_wifi_eg;
-#define WIFI_GOT_IP_BIT BIT0
-
-static void wifi_evt(void *arg, esp_event_base_t base, int32_t id, void *data)
+// ---- bootstrap console: `wifi add|forget|list|show` over USB-Serial-JTAG ----
+// Dev provisioning path; the authoritative one is the control channel (Task 3).
+// Passwords with spaces are not supported here (console splits on spaces) — use
+// the control channel for those.
+static int cmd_wifi(int argc, char **argv)
 {
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START)              esp_wifi_connect();
-    else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED)  esp_wifi_connect();
-    else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP)            xEventGroupSetBits(s_wifi_eg, WIFI_GOT_IP_BIT);
+    if (argc >= 2 && strcmp(argv[1], "list") == 0) {
+        c6_wifi_entry_t e[C6_WIFI_MAX];
+        int n = c6_wifi_list(e, C6_WIFI_MAX);
+        printf("%d known:\n", n);
+        for (int i = 0; i < n; i++) printf("  [%d] %s\n", i, e[i].ssid);  // no passwords
+    } else if (argc >= 4 && strcmp(argv[1], "add") == 0) {
+        printf("%s\n", c6_wifi_add(argv[2], argv[3]) == ESP_OK ? "ok" : "err");
+    } else if (argc >= 3 && strcmp(argv[1], "forget") == 0) {
+        printf("%s\n", c6_wifi_forget(argv[2]) == ESP_OK ? "ok" : "not found");
+    } else if (argc >= 2 && strcmp(argv[1], "show") == 0) {
+        char ssid[33], ip[16];
+        c6_wifi_ssid(ssid, sizeof(ssid));
+        c6_wifi_ip(ip, sizeof(ip));
+        printf("connected=%d ssid=%s rssi=%d ip=%s\n",
+               c6_wifi_connected(), ssid, c6_wifi_rssi(), ip);
+    } else {
+        printf("usage: wifi add <ssid> <pass> | forget <ssid> | list | show\n");
+    }
+    return 0;
 }
 
-static void wifi_sta_start(void)
+static void console_start(void)
 {
-    s_wifi_eg = xEventGroupCreate();
-    s_sta_netif = esp_netif_create_default_wifi_sta();
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_evt, NULL, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_evt, NULL, NULL));
-    wifi_init_config_t ic = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&ic));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    wifi_config_t wc = {0};
-    snprintf((char *)wc.sta.ssid, sizeof(wc.sta.ssid), "%s", WIFI_SSID);
-    snprintf((char *)wc.sta.password, sizeof(wc.sta.password), "%s", WIFI_PASS);
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_LOGI(TAG, "WiFi STA connecting to '%s'...", WIFI_SSID);
-    xEventGroupWaitBits(s_wifi_eg, WIFI_GOT_IP_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-    esp_netif_ip_info_t ip = {};
-    esp_netif_get_ip_info(s_sta_netif, &ip);
-    esp_netif_dns_info_t dns = {};
-    esp_netif_get_dns_info(s_sta_netif, ESP_NETIF_DNS_MAIN, &dns);
-    ESP_LOGI(TAG, "WiFi up: STA ip=" IPSTR " gw=" IPSTR " mask=" IPSTR " dns=" IPSTR,
-             IP2STR(&ip.ip), IP2STR(&ip.gw), IP2STR(&ip.netmask),
-             IP2STR(&dns.ip.u_addr.ip4));
-    ESP_LOGI(TAG, "self-ping: does the C6 itself have internet?");
-    c6_self_ping();
+    esp_console_repl_t *repl = NULL;
+    esp_console_repl_config_t rc = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+    rc.prompt = "c6-gw>";
+    const esp_console_cmd_t cmd = {
+        .command = "wifi", .help = "wifi add/forget/list/show", .func = &cmd_wifi,
+    };
+    esp_console_dev_usb_serial_jtag_config_t dev = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+    if (esp_console_new_repl_usb_serial_jtag(&dev, &rc, &repl) != ESP_OK) {
+        ESP_LOGW(TAG, "console init failed (non-fatal)");
+        return;
+    }
+    esp_console_cmd_register(&cmd);
+    esp_console_start_repl(repl);
 }
 
-// The gateway role: WiFi STA uplink -> eppp PPP server over SPI -> NAPT.
-// (Task 5 adds MicroLink + the 100.x route after NAPT.)
+// The gateway role: WiFi autoconnect (background) -> eppp PPP server over SPI
+// -> NAPT. Non-blocking WiFi means the gateway comes up even with no/wrong
+// creds; egress begins once WiFi associates.
 static void gateway_run(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    wifi_sta_start();   // bring the uplink up first
+    c6_wifi_start();   // NVS-backed autoconnect, non-blocking
+    console_start();   // bootstrap provisioning command
 
     eppp_config_t cfg = EPPP_DEFAULT_SERVER_CONFIG();
     cfg.transport     = EPPP_TRANSPORT_SPI;
@@ -134,18 +100,17 @@ static void gateway_run(void)
     cfg.spi.freq      = 10 * 1000 * 1000;
 
     ESP_LOGI(TAG, "eppp_listen: waiting for S3 PPP client over SPI...");
-    esp_netif_t *eppp_netif = eppp_listen(&cfg);   // blocks until client connects
+    esp_netif_t *eppp_netif = eppp_listen(&cfg);
     if (eppp_netif == NULL) {
         ESP_LOGE(TAG, "eppp_listen failed");
         return;
     }
     ESP_LOGI(TAG, "PPP client connected; enabling NAPT");
-    // Match the esp-protocols eppp slave example: NAPT on the eppp netif.
     ESP_ERROR_CHECK(esp_netif_napt_enable(eppp_netif));
     ESP_LOGI(TAG, "gateway up: S3 PPP <-> NAPT <-> WiFi");
 
     while (1) {
-        ESP_LOGI(TAG, "gw alive");
+        ESP_LOGI(TAG, "gw alive (wifi=%d)", c6_wifi_connected());
         vTaskDelay(pdMS_TO_TICKS(10000));
     }
 }
@@ -161,10 +126,9 @@ void app_main(void)
         gateway_run();   // never returns in normal operation
         break;
     case C6_MODE_SNIFFER:
-        // The sniffer image is not unified into this firmware yet (spec §8 open
-        // item: the C6 sniffer firmware location must be recovered). Idle with a
-        // clear message rather than esp_restart() — the mode flag persists, so a
-        // restart here would bootloop, violating the no-bootloop guarantee.
+        // Sniffer image not unified into this firmware yet (spec §8 open item).
+        // Idle with a clear message rather than esp_restart() — the mode flag
+        // persists, so a restart here would bootloop.
         ESP_LOGW(TAG, "mode=sniffer requested but sniffer image is not unified yet; idling");
         break;
     }
