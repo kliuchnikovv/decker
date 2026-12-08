@@ -190,6 +190,15 @@ int c6_wifi_scan(char ssids[][33], int8_t *rssi, int max)
     return out_n;
 }
 
+void c6_wifi_reconnect(void)
+{
+    // Drop the current association; the DISCONNECTED event clears s_connected
+    // and the autoconnect task rescans + picks the strongest known AP (which
+    // now includes any just-added network).
+    s_connected = false;
+    esp_wifi_disconnect();
+}
+
 // ---- status ----------------------------------------------------------------
 
 bool c6_wifi_connected(void) { return s_connected; }

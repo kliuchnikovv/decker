@@ -21,6 +21,7 @@
 #include "eppp_link.h"
 #include "c6_mode.h"
 #include "c6_wifi.h"
+#include "c6_control.h"
 
 static const char *TAG = "c6-gw";
 
@@ -107,6 +108,7 @@ static void gateway_run(void)
     }
     ESP_LOGI(TAG, "PPP client connected; enabling NAPT");
     ESP_ERROR_CHECK(esp_netif_napt_enable(eppp_netif));
+    c6_control_start(eppp_netif);   // deck control channel over the PPP link
     ESP_LOGI(TAG, "gateway up: S3 PPP <-> NAPT <-> WiFi");
 
     while (1) {

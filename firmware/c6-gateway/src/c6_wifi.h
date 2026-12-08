@@ -41,6 +41,11 @@ int c6_wifi_list(c6_wifi_entry_t *out, int max);
 // autoconnect task.
 int c6_wifi_scan(char ssids[][33], int8_t *rssi, int max);
 
+// Force the autoconnect task to re-evaluate now (disconnect -> rescan -> pick
+// strongest known). Used by the control channel after a `connect` so a newly
+// added network is joined immediately instead of on the next poll cycle.
+void c6_wifi_reconnect(void);
+
 // Live status.
 bool   c6_wifi_connected(void);
 int8_t c6_wifi_rssi(void);              // 0 when not connected
