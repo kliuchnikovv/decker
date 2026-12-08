@@ -1,0 +1,226 @@
+# AGENTS.md — Decker
+
+> Контекст для Codex. Пользователь общается по-русски; отвечай по-русски,
+> код/команды — англ.
+
+---
+
+## 1. Что это
+
+Карманный SSH-терминал на **Waveshare ESP32-S3-RLCD-4.2**. Печатаешь на
+маленькой клавиатуре (M5Stack CardKB v1.1, I²C), видишь вывод на
+рефлективном ч/б экране 400×300 (ST7305). Работа идёт на маке через SSH,
+дек — тонкий клиент.
+
+**Плеер** на ESP32-S3-Zero + cspot — второй проект, ещё не начат.
+
+---
+
+## 2. Железо (подтверждённое)
+
+| Компонент | Значение |
+|---|---|
+| Плата | Waveshare ESP32-S3-RLCD-4.2 (не Luckfox) |
+| Экран | ST7305, 400×300, `U8G2_R1` (long side landscape), вендор-драйвер `ST7305_U8g2` (`src/`) |
+| Пины дисплея | SCK=11, MOSI=12, DC=5, CS=40, RST=41 |
+| I²C | SDA=13, SCL=14 (единственная шина; наружу выведена под подписью SDA/SCL) |
+| Клавиатура | CardKB v1.1 @ 0x5F, питание от **VBUS** (5V — от 3V3 стартует, но I²C молчит) |
+| Кнопки клавы | Enter=0x0D, Bksp=0x08, Esc=0x1B, ←↑↓→=0xB4/0xB5/0xB6/0xB7, Tab=0x09, Fn+Tab=0x8C |
+| Датчики I²C | 0x18 (ES8311), 0x40 (что-то бортовое, конфликтует с колесом), 0x51 (PCF85063 RTC), 0x70 (SHTC3), 0x5F (CardKB) |
+| MCU | ESP32-S3, 16MB Flash / 8MB PSRAM (`qio_opi`) |
+
+Колесо (carotoe M5-Scroll clone, I²C 0x40) — **ещё не пришло**. Когда будет:
+0x40 конфликтует с бортовым — потребуется вторая I²C-шина через
+свободные GPIO (1/2/3/17 разведены на pin-header).
+
+**USB на маке:** порт `/dev/cu.usbmodem*`. Один физический порт мака
+глючит для esptool (заливка виснет на 5+ минут). Если такое — попросить
+пользователя переткнуть в другой USB-порт мака, номер `usbmodemNNN` сменится.
+
+---
+
+## 3. Что сейчас реализовано
+
+### Launcher
+- Три пункта (Terminal / SSH / Settings), иконки из Nerd Font,
+  инвертированная подсветка выбранного (без стрелки `>`).
+
+### Status bar (везде)
+- Слева: сила сигнала (4 столбика) + короткий SSID
+- По центру: часы `HH:MM` (SNTP)
+- Справа: батарея (иконка, `%` не откалиброван)
+- Плюс бэйджи `CTRL` / `SHFT` когда sticky-модификатор арм'ется
+
+### Terminal (локальный) — легаси-приложение
+Простой построчный буфер, эхо ввода. Толком не используется, сохранён
+как fallback.
+
+### Settings
+Меню с иконками (верхний уровень): WiFi, VPN, Bluetooth, Sensors,
+Battery, **Screen**, Time zone, About.
+- **WiFi** — статус + `Scan & connect` / `Known networks`.
+  Скан асинхронный, список сетей помечает уже сохранённые `*` и
+  подключается без запроса пароля. Хранение — `Preferences` "wifi"
+  (до 8 сетей). Автоконнект при boot и каждые 10 сек через `WiFiMulti`.
+- **VPN** — WireGuard on/off. Ключи провижинятся по USB-serial
+  (`wg set ...`), хранение в NVS.
+- **Bluetooth** — BLE-клавиатура: имя устройства, master-toggle,
+  forget pairings. NVS.
+- **Sensors** — температура/влажность с SHTC3 + uptime.
+- **Battery** — диагностика/калибровка гейджа (V, %, raw pin, scale).
+- **Screen** — подменю display-настроек:
+  - **Theme** — Dark / Light. Реализовано аппаратной инверсией панели
+    ST7305 (`setInvert()`: `0x21` on = dark/дефолт, `0x20` off = light);
+    инвертируется весь кадр разом (текст, статус-бар, подсветка строк),
+    отдельных правок рендера не требует. Live-превью на up/dn,
+    сохранение по Enter, откат по Esc. NVS `settings`/`theme`.
+    На рефлективном экране без подсветки потребление тем не различается.
+  - **Font** — 5 моно-шрифтов (6x12 / 7x14 / profont15 / 9x15 / 10x20).
+    Меняет terminal grid: пересчёт TERM_COLS/TERM_ROWS +
+    `ssh_channel_change_pty_size` живой сессии. NVS.
+  - **Sleep** — таймауты light/deep sleep (шаг 30с). NVS.
+- **Time zone** — 14 зон (UTC-8..UTC+9), NVS.
+- **About** — заглушка.
+
+### SSH-приложение (LibSSH-ESP32)
+- Список сохранённых подключений (name/host/port/user/pass), CRUD:
+  Enter=connect, `e`=edit, Backspace=delete, `[Add new]` = форма
+- Форма с 5 полями, иконки, sticky Ctrl не нужен (обычный ввод)
+- Пароль **сохраняется в NVS** namespace "ssh"; при подключении к уже
+  known-хосту не переспрашивается
+- Соединение в отдельной FreeRTOS-задаче (51KB стек)
+- PTY `xterm-256color`, TERM_COLS × TERM_ROWS (зависит от шрифта)
+- **Env через `LC_DECK=1` и `LC_DECK_NERD=1`** — на маке в `~/.zshrc`
+  можно ветвить конфиг под деку (см. §7)
+
+### 2D-эмулятор терминала (в SSH-session)
+- Grid до 65×24 клеток, dual-buffer (main + alt-screen)
+- Поддерживаемые CSI: `A/B/C/D/E/F/G` (cursor mov), `H`/`f` (pos),
+  `d` (VPA), `J/K/X` (erase), `P/@` (delete/insert char), `L/M`
+  (insert/delete line), `S` (scroll up), `s/u` (SCP/RCP),
+  `?25h/l` (cursor visibility), `?47/?1047/?1049h/l` (alt-buffer),
+  `m` (SGR — игнор, ч/б), `r` (scroll region — игнор, всегда полный)
+- ESC seq: `7/8` (DECSC/DECRC), `M` (RI), `D` (IND), `c` (RIS),
+  `( ) * +` (SCS charset select, byte swallowed)
+- UTF-8 assembly для Nerd Font glyphs в диапазоне
+  `U+E0A0..U+E0BE` (Powerline) и `U+F000..U+F2EB` (FA base)
+- Non-nerd non-ASCII глифы + box-drawing маппятся на ASCII fallback
+- Cursor — underscore (не XOR-box, чтобы не портить текст под собой)
+- **Нет:** SGR reverse-video, mouse, DECAWM control, scroll region
+
+### Клавиатура-модификаторы
+- Обычные клавиши и стрелки → в shell как `\x1b[A/B/C/D`
+- **Двойной тап Tab** → sticky Ctrl (badge `CTRL`) — следующий letter
+  идёт как Ctrl+X; Ctrl+[ = Esc
+- **Двойной тап Space** → sticky Shift; Shift+Tab = `\x1b[Z`
+- **Fn+Tab (0x8C)** = сразу Ctrl-C (`\x03`) — быстрый interrupt
+- **Двойной тап Esc** → выход из SSH-сессии; одиночный Esc → в shell
+- **Auto-repeat** через double-tap: 10Hz пока не нажата другая клавиша
+  (у CardKB нет hardware-повтора)
+
+### Шрифты
+- ProFont 15 — основной терминальный
+- U8g2 моно 6x10/6x13/7x14/10x20 — UI
+- **Nerd Font 15** (собственный bitmap, `src/nerd_font_15.c`, 21KB, 767 глифов,
+  сгенерирован из FiraCode Nerd Font через `otf2bdf` + `bdfconv`)
+
+### Часы / RTC
+NTP через `configTime()` при загрузке, часовой пояс из NVS.
+Бортовой RTC PCF85063 пока не используется.
+
+---
+
+## 4. Что ещё не сделано
+
+- **Батарея** — GPIO4 ADC, калибровка не сделана (не знаю точный делитель)
+- **Колесо-скролл** — не пришло; понадобится вторая I²C-шина
+- **Alt-screen у Codex** — TUI работает, но Codex не переключается в
+  `?1049`, поэтому `starship prompt` виден поверх интерфейса
+- **Tailscale/WireGuard** — отложено; пока только локальная сеть
+- **OTA-обновление по WiFi** — не сделано
+- **PCF85063 RTC** — не задействован (полагаемся на NTP)
+- **Аудио (ES8311/ES7210, микрофоны)** — не задействовано
+
+---
+
+## 5. Организация кода
+
+Один файл: `src/main.cpp` (~2000 строк). Секции:
+1. Pins, screen, key bindings, App struct
+2. NVS: wifi list, time zone, font
+3. Settings/WiFi UI state machine + всех render'ов
+4. SSH app: NVS для connections, form, session
+5. 2D terminal grid + VT parser
+6. FreeRTOS SSH task
+7. Launcher + main loop
+
+Вспомогательные:
+- `src/ST7305_U8g2.{h,cpp}` — вендор-драйвер экрана
+- `src/nerd_font_15.c` — сгенерированный bitmap Nerd Font
+- `platformio.ini` — env `rlcd-deck`, U8g2 + LibSSH-ESP32
+
+---
+
+## 6. Гайдлайны разработки
+
+- **Заливать через `pio run -t upload --upload-port /dev/cu.usbmodemNNN`**.
+  Если висит — переткнуть USB в другой порт мака или закрыть открытый
+  `screen`.
+- **Serial (диагностика)** — `stty -f /dev/cu.usbmodemNNN 115200 raw -echo && cat /dev/cu.usbmodemNNN`.
+  Для интерактивного — `screen`. **Screen надо закрывать перед новой
+  заливкой** (`Ctrl-A k y`), иначе порт занят.
+- Compile медленный (Python 3.14 в homebrew + огромный U8g2). Первый
+  clean-build ~7-8 мин, инкрементальный ~1-3 мин. Иногда `TimeoutError`
+  при чтении U8g2 файлов (Spotlight/AV) — retry обычно проходит.
+- Не коммить вслепую — пользователь работает параллельно (`git log`
+  проверить перед `git add`).
+- Пользователь предпочитает hints вида `[key] action` со скобками.
+
+---
+
+## 7. Настройка `.zshrc` на маке
+
+Дека шлёт `LC_DECK=1` и `LC_DECK_NERD=1`. В **конец** `~/.zshrc`:
+
+```zsh
+if [[ -n $LC_DECK ]]; then
+  # Compact prompt only if the deck can't render nerd icons.
+  if [[ -z $LC_DECK_NERD ]]; then
+    precmd_functions=()
+    preexec_functions=()
+    unset RPS1 RPROMPT
+    PROMPT='%~ $ '
+  fi
+  PROMPT_EOL_MARK=""
+  export DECK=1
+fi
+```
+
+С `LC_DECK_NERD=1` starship стартует как обычно — иконки Powerline и FA
+рендерятся через встроенный Nerd Font.
+
+**⚠️ Актуальная архитектура (после рефакторинга):** таблица выше — это
+исторические шаги-скетчи, они больше не отражают структуру репозитория.
+Сейчас прошивка разделена на общий каркас `deck_core` (`lib/deck_core/`,
+публичный API — `deck_core.h`) и отдельные git-репозитории приложений
+(`app-terminal`, `app-btkbd`, `app-ssh`), подключаемые в `platformio.ini`
+через `symlink://<abs-path>`. Каждое приложение — саморегистрирующийся
+`App` (`REGISTER_APP(...)`), лаунчер сортирует их по полю `order`. Сборка
+ОБЯЗАНА иметь `lib_archive = no` в `platformio.ini` — иначе линкер
+выбрасывает неиспользуемые регистраторы `REGISTER_APP` и приложения молча
+пропадают из лаунчера. Полное описание архитектуры, публичного API и
+рецепт добавления нового приложения — в `docs/apps-architecture.md`.
+
+---
+
+## 8. Известные quirks
+
+- **USB на маке нестабилен** — плата иногда сама пропадает и
+  переподключается (порт `usbmodemNNN` меняет номер).
+- **Смена шрифта на живой сессии** — `ssh_channel_change_pty_size`
+  отправляет SIGWINCH, но Codex иногда не reflow'ит; надо
+  перезапустить `Codex`.
+- **U8g2 fонты не имеют кириллицы** в `*_tf` вариантах — вывод русского
+  в SSH не рендерится (skip в парсере).
+- **Nerd icons в шрифте только диапазоны E0A0..E0BE и F000..F2EB** —
+  Devicons/Weather/… нет; они skip'аются.

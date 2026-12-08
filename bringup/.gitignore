@@ -7,3 +7,5 @@ dependencies.lock
 sdkconfig
 sdkconfig.*
 !sdkconfig.defaults
+# local WiFi creds for the SRAM-delta spike (never commit)
+secrets.h
