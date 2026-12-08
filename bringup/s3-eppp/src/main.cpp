@@ -1,10 +1,10 @@
-// Phase-1 Task 2 (R1): prove the A3 model links + boots on the S3 —
-//   ESP-IDF app + arduino-esp32 3.x AS A COMPONENT + espressif/eppp_link client.
-// Acceptance (sw half, no C6 present yet):
-//   (a) project with arduino component AND eppp_link client LINKS   <- the gate
-//   (b) boots
-//   (c) an eppp/PPP netif is created (link may stay DOWN — no C6 server)
-//   (d) prints MALLOC_CAP_INTERNAL free (free_internal_baseline for Task 3)
+// Phase-1 S3 spike. Two modes selected at build time:
+//   default            -> A3 model: arduino-as-component + eppp_link SPI client
+//                         (Task 2: links/boots/creates eppp netif).
+//   -DWITH_NATIVE_WIFI  -> current-deck model: native esp_wifi init + connect
+//                         (Task 3: isolate the WiFi-driver internal-SRAM cost).
+// sram_delta = free_internal(no esp_wifi) - free_internal(esp_wifi init+connect).
+// That delta is the internal SRAM the C6 offload (eppp) frees on the S3.
 #include <stdio.h>
 
 #include "freertos/FreeRTOS.h"
@@ -14,43 +14,71 @@
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "nvs_flash.h"
-#include "driver/spi_common.h"   // SPI2_HOST
 
 #include "Arduino.h"      // arduino-as-component — must resolve & link (A3 premise)
-#include "eppp_link.h"    // PPP-over-SPI client under test (R1)
 
-static const char *TAG = "s3-eppp";
-
-// Candidate S3-side SPI link pins (design doc §6). All outside octal-PSRAM
-// 26..37 and the deck's used pins. STUBS for the compile/boot gate: the link is
-// NOT expected to come up (no C6 server). Finalize + verify before Task 4.
+#ifdef WITH_NATIVE_WIFI
+#include "esp_wifi.h"
+#include "freertos/event_groups.h"
+#include "secrets.h"      // gitignored: WIFI_SSID / WIFI_PASS
+static EventGroupHandle_t s_wifi_eg;
+#define GOT_IP_BIT BIT0
+static void wifi_evt(void *a, esp_event_base_t base, int32_t id, void *d)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START)        esp_wifi_connect();
+    else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) esp_wifi_connect();
+    else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP)      xEventGroupSetBits(s_wifi_eg, GOT_IP_BIT);
+}
+#else
+#include "driver/spi_common.h"   // SPI2_HOST
+#include "eppp_link.h"           // PPP-over-SPI client (A3 model)
+// Candidate S3-side SPI link pins (design doc §6); stubs for this spike.
 #define LINK_SPI_HOST   SPI2_HOST
 #define LINK_SCLK       38
 #define LINK_MOSI       39
 #define LINK_MISO       42
 #define LINK_CS         47
-#define LINK_INTR       48   // C6->S3 handshake / data-ready
-// Reset/EN (S3->C6) = GPIO17, driven elsewhere; not part of eppp_config.
+#define LINK_INTR       48
+#endif
 
-static void log_free_internal(const char *when)
+static const char *TAG = "s3-eppp";
+
+static unsigned free_internal(void)
 {
-    ESP_LOGI(TAG, "free_internal %s: %u bytes",
-             when, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    return (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
 }
 
 extern "C" void app_main(void)
 {
-    // (a)/(b): if arduino-as-component did not link, we never get here and the
-    // build never produced an elf. Calling an Arduino API proves it is live.
-    initArduino();
+    initArduino();   // proves arduino-as-component is live at runtime
     ESP_LOGI(TAG, "initArduino() ok, millis()=%lu", (unsigned long)millis());
 
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    log_free_internal("before eppp_init");
+    // Common reference point BEFORE any radio/transport is brought up.
+    ESP_LOGI(TAG, "[measure] free_internal BEFORE: %u B", free_internal());
 
+#ifdef WITH_NATIVE_WIFI
+    // ---- current-deck model: native WiFi driver on the S3 ----
+    s_wifi_eg = xEventGroupCreate();
+    esp_netif_create_default_wifi_sta();
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_evt, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_evt, NULL, NULL));
+    wifi_init_config_t ic = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&ic));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    wifi_config_t wc = {};
+    snprintf((char *)wc.sta.ssid, sizeof(wc.sta.ssid), "%s", WIFI_SSID);
+    snprintf((char *)wc.sta.password, sizeof(wc.sta.password), "%s", WIFI_PASS);
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_LOGI(TAG, "native WiFi: waiting for IP (SSID='%s')...", WIFI_SSID);
+    xEventGroupWaitBits(s_wifi_eg, GOT_IP_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(20000));
+    ESP_LOGI(TAG, "[measure] free_internal AFTER esp_wifi init+connect: %u B", free_internal());
+#else
+    // ---- A3 model: eppp_link SPI client (no native WiFi on S3) ----
     eppp_config_t cfg = EPPP_DEFAULT_CLIENT_CONFIG();
     cfg.transport     = EPPP_TRANSPORT_SPI;
     cfg.spi.host      = LINK_SPI_HOST;
@@ -59,22 +87,15 @@ extern "C" void app_main(void)
     cfg.spi.miso      = LINK_MISO;
     cfg.spi.cs        = LINK_CS;
     cfg.spi.intr      = LINK_INTR;
-    cfg.spi.is_master = true;            // client drives the bus; verify vs eppp example before Task 4
-    cfg.spi.freq      = 10 * 1000 * 1000; // conservative start (design §6: 5-10MHz then raise)
-
-    // eppp_init() creates the PPP netif + SPI driver WITHOUT blocking on a link
-    // (unlike eppp_connect(), which would hang here with no C6). Satisfies (c).
+    cfg.spi.is_master = true;
+    cfg.spi.freq      = 10 * 1000 * 1000;
     esp_netif_t *eppp_netif = eppp_init(EPPP_CLIENT, &cfg);
-    if (eppp_netif != NULL) {
-        ESP_LOGI(TAG, "eppp netif created @ %p (link DOWN expected — no C6 yet)", eppp_netif);
-    } else {
-        ESP_LOGE(TAG, "eppp_init returned NULL");
-    }
-
-    log_free_internal("after eppp_init");
+    ESP_LOGI(TAG, "eppp netif created @ %p (link DOWN expected — no C6 yet)", eppp_netif);
+    ESP_LOGI(TAG, "[measure] free_internal AFTER eppp_init: %u B", free_internal());
+#endif
 
     while (true) {
-        log_free_internal("alive");
+        ESP_LOGI(TAG, "[measure] free_internal alive: %u B", free_internal());
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
