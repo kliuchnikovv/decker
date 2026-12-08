@@ -1,0 +1,12 @@
+# C6: 4MB flash (default 8MB -> boot assert).
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# Console on USB-Serial-JTAG (boot logs + our prints over the C6 USB port).
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# --- NAT/NAPT gateway: forward PPP(client) <-> WiFi(egress) + translate ---
+CONFIG_LWIP_IP_FORWARD=y
+CONFIG_LWIP_IPV4_NAPT=y
+
+# --- eppp transport: SPI, selected at compile time ---
+CONFIG_EPPP_LINK_DEVICE_SPI=y

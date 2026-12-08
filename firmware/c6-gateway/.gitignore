@@ -1,0 +1,11 @@
+# PlatformIO / ESP-IDF build cruft.
+.pio/
+managed_components/
+dependencies.lock
+*.orig
+# Generated sdkconfig (keep the checked-in sdkconfig.defaults).
+sdkconfig
+sdkconfig.*
+!sdkconfig.defaults
+# Local WiFi creds (never commit). Task 2 moves creds into C6 NVS.
+secrets.h
