@@ -1,0 +1,4 @@
+## Project (main-component) managed dependencies for the s3-eppp spike.
+## arduino is NOT here: it comes from the pioarduino `framework = arduino`.
+dependencies:
+  espressif/eppp_link: "^1.1.0"

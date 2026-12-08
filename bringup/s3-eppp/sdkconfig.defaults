@@ -1,0 +1,20 @@
+# --- S3 deck hardware match: 16MB flash, 8MB octal PSRAM (qio_opi) ---
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+# --- arduino-as-component (A3 core premise) ---
+# espidf is the app framework; we provide app_main and call initArduino()
+# ourselves, so Arduino must NOT auto-start its own setup()/loop() task.
+CONFIG_AUTOSTART_ARDUINO=n
+# Arduino core expects a 1kHz FreeRTOS tick.
+CONFIG_FREERTOS_HZ=1000
+
+# --- eppp_link transport selected at COMPILE time via Kconfig ---
+CONFIG_EPPP_LINK_DEVICE_SPI=y
+
+# --- console / diagnostics ---
+# S3 devkit: USB-Serial-JTAG port carries boot logs + our heap prints.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
