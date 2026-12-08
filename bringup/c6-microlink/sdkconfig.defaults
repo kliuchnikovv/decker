@@ -11,6 +11,16 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_MBEDTLS_CHACHA20_C=y
 CONFIG_MBEDTLS_POLY1305_C=y
 CONFIG_MBEDTLS_CHACHAPOLY_C=y
+# MapResponse receive buffers. The MicroLink defaults (512 KB each) assume an
+# 8 MB-PSRAM host (the S3 deck). The ESP32-C6 has NO PSRAM, so ml_psram_malloc()
+# falls back to internal heap — where 512 KB cannot be allocated (only ~243 KB
+# free). do_fetch_peers() then bails at the silent `if (!h2_recv) return -1;`
+# right after sending the MapRequest, so the node registers but never fetches
+# the netmap and loops register->fetch->reconnect forever (never CONNECTED).
+# 64 KB (the Kconfig floor) fits internal heap and holds a small tailnet's
+# MapResponse (peers + DERPMap). Peak fetch alloc: 64+64+64 KB frame_buf.
+CONFIG_ML_H2_BUFFER_SIZE_KB=64
+CONFIG_ML_JSON_BUFFER_SIZE_KB=64
 # MicroLink runtime creds: LEAVE EMPTY in git. Fill locally before flashing via
 #   pio run -e c6-microlink -t menuconfig   (Component config -> MicroLink)
 # CONFIG_ML_WIFI_SSID / CONFIG_ML_WIFI_PASSWORD / CONFIG_ML_TAILSCALE_AUTH_KEY
