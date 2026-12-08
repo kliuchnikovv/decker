@@ -1,0 +1,9 @@
+# PlatformIO / ESP-IDF build cruft for the bring-up spikes.
+.pio/
+managed_components/
+dependencies.lock
+*.orig
+# Generated sdkconfig (keep the checked-in sdkconfig.defaults).
+sdkconfig
+sdkconfig.*
+!sdkconfig.defaults

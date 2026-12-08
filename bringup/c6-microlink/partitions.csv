@@ -1,0 +1,6 @@
+# MicroLink firmware (TLS + WiFi + lwIP) exceeds the 1MB default app slot.
+# 4MB flash, single factory app, no OTA (console is USB-Serial-JTAG).
+# Name,     Type, SubType, Offset,   Size
+nvs,        data, nvs,     0x9000,   0x6000
+phy_init,   data, phy,     0xf000,   0x1000
+factory,    app,  factory, 0x10000,  0x300000

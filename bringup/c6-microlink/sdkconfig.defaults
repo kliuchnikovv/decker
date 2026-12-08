@@ -1,0 +1,16 @@
+# C6 board has 4MB flash (not devkitc-1 default 8MB) -> fixes boot assert.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# Console on USB-Serial-JTAG: boot logs / panics / our heap prints readable on
+# the C6 USB port (how the 4MB boot-loop was originally diagnosed).
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# MicroLink needs headroom; give app_main a comfortable stack.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# MicroLink's Noise handshake (ml_noise.c) calls mbedtls_chachapoly_*; those
+# symbols are only built when the mbedtls ChaCha20-Poly1305 module is enabled.
+# Without these the firmware.elf link fails with undefined references.
+CONFIG_MBEDTLS_CHACHA20_C=y
+CONFIG_MBEDTLS_POLY1305_C=y
+CONFIG_MBEDTLS_CHACHAPOLY_C=y
+# MicroLink runtime creds: LEAVE EMPTY in git. Fill locally before flashing via
+#   pio run -e c6-microlink -t menuconfig   (Component config -> MicroLink)
+# CONFIG_ML_WIFI_SSID / CONFIG_ML_WIFI_PASSWORD / CONFIG_ML_TAILSCALE_AUTH_KEY
