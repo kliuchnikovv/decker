@@ -83,11 +83,14 @@ void app_main(void) {
 
     bool announced = false;
     while (1) {
-        if (!announced && microlink_get_state(ml) == ML_STATE_CONNECTED) {
+        int st = microlink_get_state(ml);
+        if (!announced && st == ML_STATE_CONNECTED) {
             ESP_LOGI(TAG, "CONNECTED: free internal after connect = %u B",
                      free_internal());
             announced = true;
         }
+        /* periodic footprint: free internal RAM with MicroLink tasks running */
+        ESP_LOGI(TAG, "[heap] state=%d free internal = %u B", st, free_internal());
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
