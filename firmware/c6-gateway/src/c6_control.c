@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <sys/time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -220,6 +221,13 @@ static uint32_t wait_for_eppp_ip(void)
 static void listener_task(void *arg)
 {
     uint32_t bind_addr = wait_for_eppp_ip();
+    // Only the PPP client (the deck) may connect. Binding to the eppp IP is NOT
+    // enough isolation: NAPT needs CONFIG_LWIP_IP_FORWARD, and under lwIP's weak
+    // host model a packet arriving on the WiFi netif addressed to the eppp IP
+    // can be accepted. So we also check the peer address on every accept. The
+    // eppp /30 allocates server = our IP and client = our IP + 1
+    // (EPPP_DEFAULT_SERVER_CONFIG: 192.168.11.1 / .2); endianness-safe via ntohl.
+    uint32_t expected_peer = htonl(ntohl(bind_addr) + 1);
 
     int srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (srv < 0) { ESP_LOGE(TAG, "socket failed"); vTaskDelete(NULL); return; }
@@ -244,6 +252,15 @@ static void listener_task(void *arg)
         socklen_t cl = sizeof(cli);
         int fd = accept(srv, (struct sockaddr *)&cli, &cl);
         if (fd < 0) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+        if (cli.sin_addr.s_addr != expected_peer) {
+            // Not the PPP client — drop (defends the weak-host path above).
+            ESP_LOGW(TAG, "rejecting connection from non-PPP peer");
+            close(fd);
+            continue;
+        }
+        // Idle timeout so a stuck client can't hold the single-client listener.
+        struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ESP_LOGI(TAG, "client connected");
         client_loop(fd);
         close(fd);
