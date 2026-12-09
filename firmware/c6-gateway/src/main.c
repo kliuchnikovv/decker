@@ -23,6 +23,7 @@
 #include "c6_wifi.h"
 #include "c6_control.h"
 #include "c6_vpn.h"
+#include "c6_led.h"
 
 static const char *TAG = "c6-gw";
 
@@ -88,6 +89,7 @@ static void gateway_run(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     c6_wifi_start();   // NVS-backed autoconnect, non-blocking
+    c6_led_start();    // WS2812 status LED; reflects WiFi/VPN even before PPP is up
     console_start();   // bootstrap provisioning command
 
     // Bring the Tailscale tunnel up over WiFi. Started BEFORE eppp_listen
