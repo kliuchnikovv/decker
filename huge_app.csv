@@ -1,0 +1,9 @@
+# Deck partition table (16MB flash) — mirrors arduino-esp32's bundled
+# huge_app.csv, which was used under the plain-arduino build. Under the A3
+# espidf framework the CSV must live at the project root.
+# Name,     Type, SubType,  Offset,   Size,     Flags
+nvs,        data, nvs,      0x9000,   0x5000,
+otadata,    data, ota,      0xe000,   0x2000,
+app0,       app,  ota_0,    0x10000,  0x300000,
+spiffs,     data, spiffs,   0x310000, 0xCE0000,
+coredump,   data, coredump, 0xFF0000, 0x10000,

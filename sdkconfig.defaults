@@ -1,0 +1,29 @@
+# Phase-3 Task 3: deck under the A3 model (ESP-IDF + arduino-esp32 3.x as a
+# component). Authoritative hardware + framework config for the espidf build.
+
+# --- S3 deck hardware: 16MB flash, 8MB octal PSRAM (qio_opi) ---
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+# --- arduino-as-component ---
+# Keep Arduino's setup()/loop() entry: arduino-as-component registers app_main
+# and starts the loop task. src/main.cpp (deck_setup/deck_loop) is unchanged.
+CONFIG_AUTOSTART_ARDUINO=y
+# Arduino core expects a 1kHz FreeRTOS tick.
+CONFIG_FREERTOS_HZ=1000
+
+# --- Bluetooth: match arduino-esp32's own defaults (the plain-arduino build
+# used exactly these). BT controller + Bluedroid host enabled; the deck's BLE HID
+# runs on NimBLE-Arduino (PlatformIO lib), which provides its own NimBLE host and
+# only needs the controller. Do NOT set CONFIG_BT_NIMBLE_ENABLED here — that would
+# also compile ESP-IDF's bundled NimBLE and collide with NimBLE-Arduino. ---
+CONFIG_BT_ENABLED=y
+CONFIG_BT_CONTROLLER_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+
+# Console: the deck's USB-C is native USB in TinyUSB CDC mode
+# (ARDUINO_USB_CDC_ON_BOOT=1, see platformio.ini), so do NOT enable
+# USB-Serial-JTAG here (same pins, would conflict). UART0 default console is
+# left as-is for Task 3; Task 4 revisits it when eppp takes the UART0 pads.
