@@ -14,8 +14,17 @@
                          // which collides with lwip's INADDR_NONE macro in this TU.
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 void ts_sync_c6(void);
+
+// Serializes every control RPC. The C6 control channel serves ONE client at a
+// time (listen backlog 1); the background status task and the UI task both call
+// c6_rpc, so without this lock two concurrent connects race the single-client
+// server and wedge the deck's control client. Created in c6_status_poll() before
+// the status task is spawned, so by the time a concurrent caller exists the lock
+// does too; a NULL lock (pre-init, UI-only, no contention) simply skips locking.
+static SemaphoreHandle_t s_rpc_lock = nullptr;
 
 #define C6_CTRL_IP    "192.168.11.1"
 #define C6_CTRL_PORT  7777
@@ -31,8 +40,10 @@ static bool c6_rpc(const char *req, char *resp, int resp_cap, int timeout_s)
 {
   if (!net_link_up()) return false;
 
+  if (s_rpc_lock) xSemaphoreTake(s_rpc_lock, portMAX_DELAY);
+
   int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return false;
+  if (fd < 0) { if (s_rpc_lock) xSemaphoreGive(s_rpc_lock); return false; }
 
   struct timeval tv = { timeout_s, 0 };
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -54,19 +65,29 @@ static bool c6_rpc(const char *req, char *resp, int resp_cap, int timeout_s)
       off += (size_t)n;
     }
     if (off == len && send(fd, "\n", 1, 0) == 1) {
-      // read until newline / cap / timeout
+      // Read the response in CHUNKS, not byte-by-byte: a 1-byte recv() loop
+      // ACK-stalls over PPP-over-SPI (each byte can wait on a delayed ACK), so
+      // a small ~150 B status reply could take >1 s and miss its timeout. One
+      // \n-framed line per request; the server closes after it.
       int got = 0;
       while (got < resp_cap - 1) {
-        int r = recv(fd, resp + got, 1, 0);
+        int r = recv(fd, resp + got, resp_cap - 1 - got, 0);
         if (r <= 0) break;                 // timeout / closed
-        if (resp[got] == '\n') { ok = true; break; }
-        if (resp[got] != '\r') got++;      // ignore CR per protocol
+        int end = got + r;
+        for (int i = got; i < end; i++) {
+          if (resp[i] == '\n') { resp[i] = '\0'; ok = true; break; }
+        }
+        got = end;
+        if (ok) break;
       }
-      resp[got] = '\0';
+      if (!ok) resp[got < resp_cap ? got : resp_cap - 1] = '\0';
+      char *cr = strchr(resp, '\r');       // tolerate \r\n per protocol
+      if (cr) *cr = '\0';
       // Reaching the cap without newline is a truncated/invalid frame.
     }
   }
   close(fd);
+  if (s_rpc_lock) xSemaphoreGive(s_rpc_lock);
   return ok;
 }
 
@@ -175,7 +196,9 @@ bool c6_status(c6_status_t *out)
 {
   memset(out, 0, sizeof(*out));
   char resp[C6_FRAME_MAX + 2];
-  if (!c6_rpc("{\"cmd\":\"status\"}", resp, sizeof(resp), 1)) return false;
+  // 3 s (not 1 s): over PPP-over-SPI a status reply can take >1 s to arrive;
+  // a 1 s timeout dropped ~half the polls, freezing the cached WiFi/VPN state.
+  if (!c6_rpc("{\"cmd\":\"status\"}", resp, sizeof(resp), C6_IO_TIMEOUT)) return false;
   cJSON *root = nullptr;
   if (!c6_parse_ok(resp, &root)) return false;
 
@@ -265,6 +288,9 @@ static void c6_status_task(void *)
 void c6_status_poll(void)
 {
   if (s_poll_started) return;
+  // Create the RPC lock BEFORE spawning the status task, so the lock always
+  // exists by the time a second (task) caller can contend with the UI.
+  if (!s_rpc_lock) s_rpc_lock = xSemaphoreCreateMutex();
   s_poll_started = true;
   if (xTaskCreate(c6_status_task, "c6_status", 4096, nullptr, 2, nullptr) != pdPASS)
     s_poll_started = false;

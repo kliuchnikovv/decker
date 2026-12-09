@@ -26,7 +26,9 @@
 #define LINK_MISO       44   // UART0 RXD pad (NOT 20 = USB D+)
 #define LINK_CS         17
 #define LINK_INTR        3
-#define LINK_FREQ_HZ    (10 * 1000 * 1000)   // plan §6: start 5-10MHz, raise later
+#define LINK_FREQ_HZ    (5 * 1000 * 1000)    // 5MHz: 10MHz was marginal on the
+                                             // provisional wiring (slow/failing
+                                             // control RPCs); must match C6 slave.
 
 static const char *TAG = "net_link";
 

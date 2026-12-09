@@ -1034,6 +1034,15 @@ bool settings_key(uint8_t k)
     case SS_KNOWN:
       if ((k == KEY_UP || k == KEY_WHEEL_UP) && known_sel > 0) { known_sel--; }
       if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN) && known_sel < c6_known_n - 1) { known_sel++; }
+      if (k == KEY_ENTER && c6_known_n > 0) {
+        // Reconnect a saved network from the Known screen: the C6 keeps its
+        // stored credential (c6_connect with pass omitted), so no password entry.
+        pending_ssid = c6_known_ssids[known_sel];
+        connect_use_stored = true;
+        pass_input = ""; pass_show = false;
+        start_connect();
+        return true;
+      }
       if ((k == KEY_BKSP || k == 0x7F) && c6_known_n > 0) {
         c6_forget(c6_known_ssids[known_sel]);   // the C6 drops it + disconnects if active
         c6_refresh_known();

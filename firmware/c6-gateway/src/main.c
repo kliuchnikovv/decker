@@ -107,7 +107,8 @@ static void gateway_run(void)
     cfg.spi.miso      = C6_MISO;
     cfg.spi.cs        = C6_CS;
     cfg.spi.intr      = C6_INTR;
-    cfg.spi.freq      = 10 * 1000 * 1000;
+    cfg.spi.freq      = 5 * 1000 * 1000;   // 5MHz: 10MHz was marginal on the
+                                           // provisional wiring; match S3 master.
 
     ESP_LOGI(TAG, "eppp_listen: waiting for S3 PPP client over SPI...");
     esp_netif_t *eppp_netif = eppp_listen(&cfg);
