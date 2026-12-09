@@ -23,6 +23,10 @@ CONFIG_BT_ENABLED=y
 CONFIG_BT_CONTROLLER_ENABLED=y
 CONFIG_BT_BLUEDROID_ENABLED=y
 
+# --- eppp_link: PPP-over-SPI uplink to the C6 gateway (Task 4). The S3 is the
+# SPI master / PPP client; net_link.cpp brings it up. ---
+CONFIG_EPPP_LINK_DEVICE_SPI=y
+
 # Console: the deck's USB-C is native USB in TinyUSB CDC mode
 # (ARDUINO_USB_CDC_ON_BOOT=1, see platformio.ini), so do NOT enable
 # USB-Serial-JTAG here (same pins, would conflict). UART0 default console is

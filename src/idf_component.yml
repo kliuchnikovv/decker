@@ -1,0 +1,6 @@
+## Deck (A3) main-component managed dependencies.
+## arduino is NOT here — it comes from pioarduino `framework = arduino, espidf`.
+## eppp_link is the PPP-over-SPI uplink to the C6 gateway (Task 4), consumed by
+## lib/deck_core/net_link.cpp.
+dependencies:
+  espressif/eppp_link: "^1.1.0"

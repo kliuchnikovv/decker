@@ -79,8 +79,9 @@ void deck_setup()
 
   audio_begin();
 
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(true);          // modem-sleep: radio dozes between beacons (big idle saving)
+  // Task 4: the S3 native WiFi driver is gone (the C6 owns the radio + NAPT).
+  // No WiFi.mode()/esp_wifi_init() here — that boot-path init is exactly the
+  // ~154 KB internal-SRAM the eppp uplink reclaims. The uplink is started below.
   battery_begin();
   sysmon_begin();     // CPU-load idle hooks + status-bar toggle from NVS
   pwr_begin();
@@ -97,8 +98,10 @@ void deck_setup()
                     // No-op when the toggle is off (bt_ble_start checks it).
   ts_cfg_load();
   libssh_begin();
-  Serial.printf("[boot] %d saved wifi network(s)\r\n", known_count);
-  if (known_count > 0) wifi_multi.run();
+  // Task 4: bring the eppp uplink to the C6 up in the background (non-blocking —
+  // the launcher must appear even with the C6 powered down). Replaces the old
+  // WiFiMulti.run() boot-time association.
+  net_link_start();
 
   launcher_render();
 }
@@ -175,16 +178,10 @@ void deck_loop()
     repeat_next_ms = millis() + 100;      // 10Hz
   }
 
-  // Periodic WiFiMulti reconnect — skip while user is actively doing WiFi setup.
-  static uint32_t last_multi_ms = 0;
-  bool wifi_busy = (current_app >= 0 && deck_app_list()[current_app] == &settings_app &&
-                    deck_settings_busy());
-  if (!wifi_busy && millis() - last_multi_ms > 10000) {
-    last_multi_ms = millis();
-    if (wifi_multi_dirty) wifi_rebuild_multi();
-    if (known_count > 0 && WiFi.status() != WL_CONNECTED) wifi_multi.run();
-    ts_ensure();     // bring the Tailscale tunnel up alongside the wifi state
-  }
+  // Task 4: no periodic WiFiMulti reconnect — the C6 owns the radio and the eppp
+  // link self-maintains (eppp_connect retries inside net_link's background task).
+  // The old ts_ensure() tick is gone with the S3-side MicroLink (Task 6 wires the
+  // SSH->tailnet data path over the link instead).
 
   // Battery sampling every ~3s; repaint on any change.
   static uint32_t last_bat_ms = 0;

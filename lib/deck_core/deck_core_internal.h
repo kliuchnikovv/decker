@@ -131,7 +131,12 @@ void wifi_serial_exec(const String &line);   // USB-serial provisioning
 int  wifi_known_index(const String &ssid);
 void wifi_rebuild_multi();
 
-// tailscale.cpp — Tailscale client via MicroLink (replaces the old WireGuard vpn.cpp)
+// net_link.cpp — eppp (PPP-over-SPI) uplink to the C6 gateway (Task 4). Replaces
+// the S3 native WiFi driver on the boot path; net_link_start()/net_link_up().
+#include "net_link.h"
+
+// tailscale.cpp — Tailscale client (Task 4: MicroLink moved to the C6; the S3-side
+// data path is stubbed until Task 6 wires SSH->tailnet over the eppp link)
 struct microlink_s;               // opaque MicroLink handle (see microlink.h)
 extern bool     ts_up;            // connected to the tailnet
 extern uint32_t ts_vpn_ip;        // our 100.x address, host byte order
