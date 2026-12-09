@@ -1471,8 +1471,7 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
     if (!h2_recv) return -1;
     size_t h2_total = 0;
 
-    uint8_t *resp_buf = ml_psram_malloc(ML_JSON_BUFFER_SIZE);
-    if (!resp_buf) { free(h2_recv); return -1; }
+    uint8_t *resp_buf = NULL;  /* Allocated after receiving, to reduce C6 peak RAM. */
     size_t json_total = 0;
 
     /* Set extended recv timeout for large MapResponse (60 seconds) */
@@ -1490,10 +1489,17 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
     bool got_end_stream = false;
     for (int read_count = 0; read_count < 200; read_count++) {
         uint8_t *frame_buf = ml_psram_malloc(65536);
-        if (!frame_buf) break;
+        if (!frame_buf) {
+            ESP_LOGE(TAG, "Cannot allocate 64KB MapResponse frame buffer: internal free=%u largest=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            break;
+        }
 
         int frame_len = noise_recv(ml, noise, frame_buf, 65536);
         if (frame_len <= 0) {
+            ESP_LOGW(TAG, "MapResponse socket ended before Noise frame: errno=%d after %d frames",
+                     errno, read_count);
             free(frame_buf);
             break;
         }
@@ -1566,6 +1572,19 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
     ESP_LOGI(TAG, "Accumulated %dKB of H2 data from Noise frames (%lums)",
              (int)(h2_total / 1024),
              (unsigned long)(ml_get_time_ms() - recv_start_ms));
+
+    /* The C6 has no PSRAM. Keep only h2_recv allocated while receiving the
+     * response; allocating resp_buf here used to leave too little contiguous
+     * heap for the next 64KB Noise frame buffer. */
+    resp_buf = ml_psram_malloc(ML_JSON_BUFFER_SIZE);
+    if (!resp_buf) {
+        ESP_LOGE(TAG, "Cannot allocate %uKB MapResponse JSON buffer: internal free=%u largest=%u",
+                 (unsigned)(ML_JSON_BUFFER_SIZE / 1024),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        free(h2_recv);
+        return -1;
+    }
 
     /* Now parse complete H2 frames from accumulated buffer */
     int fpos = 0;

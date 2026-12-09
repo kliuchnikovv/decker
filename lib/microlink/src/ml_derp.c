@@ -627,7 +627,9 @@ void ml_derp_tx_task(void *arg) {
         }
 
         /* Yield briefly */
-        vTaskDelay(pdMS_TO_TICKS(1));
+        /* CONFIG_FREERTOS_HZ may be 100, where pdMS_TO_TICKS(1) truncates
+         * to zero and lets this connected I/O task starve IDLE/the watchdog. */
+        vTaskDelay(1);
     }
 
     /* Free the mbedTLS context + DERP socket before the task dies. Without this,
