@@ -3,6 +3,17 @@
    shipped in the ESP-IDF/arduino SDK) for the vendored ChaCha20/Poly1305/
    ChaChaPoly sources. Provides the config include, the byte macros those files
    use, and force-enables the three modules so their headers declare the API. */
+
+/* The vendored mbed TLS 2.28 sources read context members directly
+   (ctx->queue, ctx->queue_len, ...). Under arduino-esp32 3.x the SDK ships
+   mbed TLS 3.x headers where those members are wrapped in MBEDTLS_PRIVATE(),
+   which otherwise name-mangles them. Unlock direct access for these (and only
+   these) translation units — this header is included only by the shim. Must
+   precede any mbedtls header so private_access.h sees it. */
+#ifndef MBEDTLS_ALLOW_PRIVATE_ACCESS
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
+#endif
+
 #if !defined(MBEDTLS_CONFIG_FILE)
 #include "mbedtls/config.h"
 #else
@@ -18,6 +29,18 @@
 #endif
 #ifndef MBEDTLS_CHACHAPOLY_C
 #define MBEDTLS_CHACHAPOLY_C
+#endif
+
+/* mbed TLS 3.x removed the parameter-validation feature (MBEDTLS_CHECK_PARAMS
+   and the MBEDTLS_INTERNAL_VALIDATE* macros that platform_util.h used to
+   define). The vendored 2.28 sources still reference them; with the feature
+   gone the preprocessor leaves them as undeclared identifiers -> undefined
+   references at link. Supply them as no-ops (their disabled-2.28 form). */
+#ifndef MBEDTLS_INTERNAL_VALIDATE_RET
+#define MBEDTLS_INTERNAL_VALIDATE_RET(cond, ret) do { } while (0)
+#endif
+#ifndef MBEDTLS_INTERNAL_VALIDATE
+#define MBEDTLS_INTERNAL_VALIDATE(cond) do { } while (0)
 #endif
 
 #ifndef MBEDTLS_GET_UINT32_LE
