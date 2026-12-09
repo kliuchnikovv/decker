@@ -43,6 +43,11 @@ static const char *TAG = "ml_coord";
 static uint8_t s_node_key_challenge[32] = {0};
 static bool s_has_node_key_challenge = false;
 
+/* Tailscale two-step registration: AuthURL without Node requires a follow-up
+ * RegisterRequest on the same live Noise/H2 connection. The control plane may
+ * hold that request open until authorization completes. */
+static char s_followup_url[512] = {0};
+
 /* Coordination state machine */
 typedef enum {
     COORD_IDLE,
@@ -119,6 +124,7 @@ static int coord_recv(microlink_t *ml, uint8_t *buf, size_t len) {
                 if (++retries > 300) {  /* ~3 seconds */
                     ESP_LOGE(TAG, "coord_recv partial timeout: %d/%d bytes",
                              (int)recvd, (int)len);
+                    errno = ETIMEDOUT;  /* caller must not retry a partial frame */
                     return -1;
                 }
                 vTaskDelay(pdMS_TO_TICKS(10));
@@ -166,6 +172,7 @@ static int noise_send(microlink_t *ml, ml_noise_state_t *noise,
 /* Receive and decrypt a Noise transport frame, returns plaintext length */
 static int noise_recv(microlink_t *ml, ml_noise_state_t *noise,
                         uint8_t *plaintext, size_t max_len) {
+    errno = 0;
     /* Read 3-byte frame header */
     uint8_t hdr[3];
     if (coord_recv(ml, hdr, 3) < 0) return -1;
@@ -687,7 +694,7 @@ static int do_h2_preface(microlink_t *ml, ml_noise_state_t *noise) {
  * State: REGISTER - Send RegisterRequest, parse RegisterResponse
  * ========================================================================== */
 
-static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
+static int do_register(microlink_t *ml, ml_noise_state_t *noise, uint32_t stream_id) {
     int64_t t_reg_start = esp_timer_get_time();
 
     /* Build RegisterRequest JSON */
@@ -708,6 +715,13 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         cJSON *auth = cJSON_CreateObject();
         cJSON_AddStringToObject(auth, "AuthKey", ml->config.auth_key);
         cJSON_AddItemToObject(root, "Auth", auth);
+    }
+
+    /* Followup: the control plane holds this request until authorization is
+     * complete. Node and its addresses are delivered later in MapResponse. */
+    if (s_followup_url[0]) {
+        cJSON_AddStringToObject(root, "Followup", s_followup_url);
+        ESP_LOGI(TAG, "RegisterRequest includes Followup (finalizing registration)");
     }
 
     /* Hostinfo */
@@ -772,14 +786,14 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     int hdr_len = ml_h2_build_headers_frame(h2_buf + h2_pos, json_len + 512 - h2_pos,
                                               "POST", "/machine/register",
                                               CTRL_HOST(ml), "application/json",
-                                              1, false);
+                                              stream_id, false);
     if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
     h2_pos += hdr_len;
 
     /* DATA frame (JSON body, END_STREAM) */
     int data_len = ml_h2_build_data_frame(h2_buf + h2_pos, json_len + 512 - h2_pos,
                                             (uint8_t *)json_str, json_len,
-                                            1, true);
+                                            stream_id, true);
     free(json_str);
     if (data_len < 0) { free(h2_buf); return -1; }
     h2_pos += data_len;
@@ -805,29 +819,68 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     if (!resp_buf) { free(h2_resp); return -1; }
     size_t resp_total = 0;
 
-    /* Accumulate Noise frames into H2 buffer.
-     * Scan each frame for H2 END_STREAM on stream 1 to break early
-     * instead of blocking 60s waiting for more data that won't come. */
+    /* Followup registration is a long poll. Use short receive timeouts so
+     * shutdown stays responsive, retrying EAGAIN without losing H2 state. */
+    struct timeval register_tv = { .tv_sec = 5, .tv_usec = 0 };
+    ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO, &register_tv, sizeof(register_tv));
+
+    /* Accumulate Noise frames until this request's HTTP/2 stream ends. */
     bool got_register_end = false;
-    for (int frame_count = 0; frame_count < 10 && !got_register_end; frame_count++) {
+    uint64_t last_register_ping_ms = ml_get_time_ms();
+    while (!got_register_end) {
         uint8_t *frame_buf = ml_psram_malloc(4096);
-        if (!frame_buf) break;
+        if (!frame_buf) {
+            free(h2_resp);
+            free(resp_buf);
+            return -1;
+        }
 
         int frame_len = noise_recv(ml, noise, frame_buf, 4096);
         if (frame_len <= 0) {
+            int recv_errno = errno;
             free(frame_buf);
-            break;
+            if ((recv_errno == EAGAIN || recv_errno == EWOULDBLOCK) &&
+                !(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
+                /* Followup is a control-plane long poll. Keep the Noise/H2
+                 * connection alive and remain cancellable while it waits. */
+                uint64_t now_ms = ml_get_time_ms();
+                if (now_ms - last_register_ping_ms >= 15000) {
+                    uint8_t ping_frame[17] = {
+                        0x00, 0x00, 0x08, 0x06, 0x00,
+                        0x00, 0x00, 0x00, 0x00,
+                        0x52, 0x45, 0x47, 0x49, 0x53, 0x54, 0x45, 0x52
+                    };
+                    if (noise_send(ml, noise, ping_frame, sizeof(ping_frame)) < 0) {
+                        free(h2_resp);
+                        free(resp_buf);
+                        return -1;
+                    }
+                    last_register_ping_ms = now_ms;
+                    ESP_LOGD(TAG, "Sent HTTP/2 PING while registration follow-up waits");
+                }
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
+            free(h2_resp);
+            free(resp_buf);
+            return -1;
         }
 
-        ESP_LOGI(TAG, "RegisterResponse Noise frame %d: %d bytes", frame_count, frame_len);
+        ESP_LOGI(TAG, "RegisterResponse Noise frame for stream %lu: %d bytes",
+                 (unsigned long)stream_id, frame_len);
 
-        if (h2_resp_len + frame_len < 16384) {
-            memcpy(h2_resp + h2_resp_len, frame_buf, frame_len);
-            h2_resp_len += frame_len;
+        if (h2_resp_len + frame_len > 16384) {
+            ESP_LOGE(TAG, "RegisterResponse exceeds H2 buffer capacity");
+            free(frame_buf);
+            free(h2_resp);
+            free(resp_buf);
+            return -1;
         }
+        memcpy(h2_resp + h2_resp_len, frame_buf, frame_len);
+        h2_resp_len += frame_len;
         free(frame_buf);
 
-        /* Scan accumulated buffer for H2 END_STREAM on stream 1 */
+        /* Scan accumulated buffer for this request stream's END_STREAM. */
         int scan = 0;
         while (scan + 9 <= (int)h2_resp_len) {
             uint32_t fl = (h2_resp[scan] << 16) | (h2_resp[scan+1] << 8) | h2_resp[scan+2];
@@ -837,7 +890,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
                           (h2_resp[scan+7] << 8) | h2_resp[scan+8];
             if (fl > 1000000 || scan + 9 + (int)fl > (int)h2_resp_len) break;
             /* END_STREAM (0x01) on stream 1 in DATA(0x00) or HEADERS(0x01) frame */
-            if (fs == 1 && (ft == 0x00 || ft == 0x01) && (ff & 0x01)) {
+            if (fs == stream_id && (ft == 0x00 || ft == 0x01) && (ff & 0x01)) {
                 got_register_end = true;
                 break;
             }
@@ -846,7 +899,6 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     }
 
     /* Parse H2 frames from accumulated buffer */
-    bool got_end_stream = false;
     int fpos = 0;
     while (fpos + 9 <= (int)h2_resp_len) {
         uint32_t f_len = (h2_resp[fpos] << 16) | (h2_resp[fpos + 1] << 8) | h2_resp[fpos + 2];
@@ -864,25 +916,25 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
             break;
         }
 
-        /* Only process frames on stream 1 (our RegisterResponse).
-         * Stream 0 = connection-level (SETTINGS, WINDOW_UPDATE, PING) */
-        if (f_stream == 1) {
+        /* Only process frames on this request stream. Stream 0 contains
+         * connection-level SETTINGS, WINDOW_UPDATE, and PING frames. */
+        if (f_stream == stream_id) {
             if (f_type == 0x00 && f_len > 0) {  /* DATA frame */
                 if (resp_total + f_len < 8192) {
                     memcpy(resp_buf + resp_total, h2_resp + fpos, f_len);
                     resp_total += f_len;
                 }
-                if (f_flags & 0x01) got_end_stream = true;
             }
-            if (f_type == 0x01 && (f_flags & 0x01)) got_end_stream = true;
         }
 
         fpos += f_len;
     }
     free(h2_resp);
+    struct timeval normal_register_tv = { .tv_sec = 60, .tv_usec = 0 };
+    ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO,
+                  &normal_register_tv, sizeof(normal_register_tv));
 
-    /* Send connection-level WINDOW_UPDATE for RegisterResponse.
-     * Stream 1 is closed (END_STREAM received), only update connection level. */
+    /* Send connection-level WINDOW_UPDATE for RegisterResponse. */
     if (resp_total > 0) {
         uint8_t wu_buf[13];
         int wu_len = ml_h2_build_window_update(wu_buf, 13, 0, (uint32_t)resp_total);
@@ -895,7 +947,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         ESP_LOGW(TAG, "No DATA frame in RegisterResponse");
         free(resp_buf);
         /* Not fatal - server may just return headers-only 200 */
-        return 0;
+        return -1;
     }
 
     uint8_t *json_data = resp_buf;
@@ -929,7 +981,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     } else if (json_offset < 0) {
         ESP_LOGW(TAG, "No '{' found in RegisterResponse data");
         free(resp_buf);
-        return 0;
+        return -1;
     }
 
     /* Null-terminate for cJSON */
@@ -942,7 +994,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         ESP_LOGW(TAG, "First 100 chars: %.100s", parse_start);
         parse_start[parse_len] = saved;
         free(resp_buf);
-        return 0;  /* Not fatal - we'll get peers in MapResponse */
+        return -1;
     }
     parse_start[parse_len] = saved;
     free(resp_buf);
@@ -997,12 +1049,37 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         }
     }
 
+    cJSON *reg_error = cJSON_GetObjectItem(resp_json, "Error");
+    if (reg_error && cJSON_IsString(reg_error) && reg_error->valuestring[0]) {
+        ESP_LOGE(TAG, "RegisterResponse error: %s", reg_error->valuestring);
+        cJSON_Delete(resp_json);
+        return -1;
+    }
+
+    cJSON *authurl = cJSON_GetObjectItem(resp_json, "AuthURL");
+    bool registration_complete = true;
+    if (authurl && cJSON_IsString(authurl) && authurl->valuestring[0]) {
+        if (strlen(authurl->valuestring) >= sizeof(s_followup_url)) {
+            ESP_LOGE(TAG, "RegisterResponse AuthURL exceeds supported length");
+            cJSON_Delete(resp_json);
+            return -1;
+        }
+        strlcpy(s_followup_url, authurl->valuestring, sizeof(s_followup_url));
+        registration_complete = false;
+        ESP_LOGW(TAG, "RegisterResponse has AuthURL; sending follow-up on this connection");
+    } else if (s_followup_url[0]) {
+        ESP_LOGI(TAG, "Follow-up registration completed; fetching self Node from MapResponse");
+        s_followup_url[0] = '\0';
+    } else {
+        ESP_LOGI(TAG, "Registration accepted; fetching self Node from MapResponse");
+    }
+
     cJSON_Delete(resp_json);
 
     int64_t t_reg_done = esp_timer_get_time();
     ESP_LOGI(TAG, "[TIMING] Register total: %lld ms", (t_reg_done - t_reg_start) / 1000);
 
-    return 0;
+    return registration_complete ? 0 : 1;
 }
 
 /* ============================================================================
@@ -2258,20 +2335,33 @@ void ml_coord_task(void *arg) {
 
         case COORD_REGISTER:
             ESP_LOGI(TAG, "Registering...");
-            if (do_register(ml, &noise) < 0) {
-                ESP_LOGE(TAG, "Registration failed");
-                ml_close_sock(ml->coord_sock);
-                ml->coord_sock = -1;
-                state = COORD_RECONNECTING;
-                break;
+            {
+                uint32_t register_stream_id = 1;
+                int register_result;
+                do {
+                    register_result = do_register(ml, &noise, register_stream_id);
+                    if (register_result > 0) {
+                        register_stream_id += 2;
+                        ESP_LOGI(TAG, "Waiting for final RegisterResponse (stream=%lu)",
+                                 (unsigned long)register_stream_id);
+                    }
+                } while (register_result > 0 &&
+                         !(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST));
+                if (register_result != 0) {
+                    ESP_LOGE(TAG, "Registration failed or cancelled");
+                    ml_close_sock(ml->coord_sock);
+                    ml->coord_sock = -1;
+                    state = COORD_RECONNECTING;
+                    break;
+                }
             }
             state = COORD_FETCH_PEERS;
             break;
 
         case COORD_FETCH_PEERS:
             ESP_LOGI(TAG, "Fetching peers...");
-            if (do_fetch_peers(ml, &noise) < 0) {
-                ESP_LOGW(TAG, "MapRequest failed, will retry");
+            if (do_fetch_peers(ml, &noise) < 0 || ml->vpn_ip == 0) {
+                ESP_LOGW(TAG, "MapRequest failed or self Node has no IPv4 address, will retry");
                 ml_close_sock(ml->coord_sock);
                 ml->coord_sock = -1;
                 state = COORD_RECONNECTING;
