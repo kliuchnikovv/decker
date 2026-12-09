@@ -333,6 +333,13 @@ esp_err_t microlink_start(microlink_t *ml) {
 
     ml->state = ML_STATE_WIFI_WAIT;
 
+    /* Clear a stale shutdown request from a previous microlink_stop(): the
+     * tasks created below check ML_EVT_SHUTDOWN_REQUEST and self-exit if it is
+     * still set, which would leave a restarted tunnel stuck in WIFI_WAIT (the
+     * coord task dies before processing ML_CMD_CONNECT). Re-arm the group so a
+     * stop/start (resume) cycle brings the tunnel back up. */
+    xEventGroupClearBits(ml->events, ML_EVT_SHUTDOWN_REQUEST);
+
     /* Set WiFi TX power if configured */
     if (ml->config.wifi_tx_power_dbm > 0) {
         int8_t power_quarter_dbm = ml->config.wifi_tx_power_dbm * 4;
