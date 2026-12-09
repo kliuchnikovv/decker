@@ -10,3 +10,16 @@ CONFIG_LWIP_IPV4_NAPT=y
 
 # --- eppp transport: SPI, selected at compile time ---
 CONFIG_EPPP_LINK_DEVICE_SPI=y
+
+# --- MicroLink (Tailscale tunnel on the C6, Task 5) ---
+# Noise handshake (ml_noise.c) needs mbedtls ChaCha20-Poly1305; without these
+# the link fails with undefined mbedtls_chachapoly_* references.
+CONFIG_MBEDTLS_CHACHA20_C=y
+CONFIG_MBEDTLS_POLY1305_C=y
+CONFIG_MBEDTLS_CHACHAPOLY_C=y
+# MapResponse receive buffers default to 512 KB (sized for the S3's 8 MB PSRAM).
+# The C6 has NO PSRAM (~243 KB free internal heap) so 512 KB cannot be
+# allocated and do_fetch_peers bails before the netmap — see Task 4. 64 KB (the
+# Kconfig floor) fits internal heap and holds a small tailnet's MapResponse.
+CONFIG_ML_H2_BUFFER_SIZE_KB=64
+CONFIG_ML_JSON_BUFFER_SIZE_KB=64

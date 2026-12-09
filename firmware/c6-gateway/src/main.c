@@ -22,6 +22,7 @@
 #include "c6_mode.h"
 #include "c6_wifi.h"
 #include "c6_control.h"
+#include "c6_vpn.h"
 
 static const char *TAG = "c6-gw";
 
@@ -88,6 +89,12 @@ static void gateway_run(void)
 
     c6_wifi_start();   // NVS-backed autoconnect, non-blocking
     console_start();   // bootstrap provisioning command
+
+    // Bring the Tailscale tunnel up over WiFi. Started BEFORE eppp_listen
+    // (which blocks until the S3 PPP client connects) because the tunnel runs
+    // over WiFi and must not wait on the deck link. Non-blocking; stays "idle"
+    // if no NVS auth-key (c6cfg/tskey) — NAPT egress is unaffected either way.
+    c6_vpn_start(NULL);
 
     eppp_config_t cfg = EPPP_DEFAULT_SERVER_CONFIG();
     cfg.transport     = EPPP_TRANSPORT_SPI;

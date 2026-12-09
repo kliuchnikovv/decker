@@ -1,6 +1,7 @@
 #include "c6_control.h"
 #include "c6_wifi.h"
 #include "c6_mode.h"
+#include "c6_vpn.h"
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
@@ -134,10 +135,22 @@ static void cmd_status(int fd)
     cJSON_AddNumberToObject(wifi, "rssi", c6_wifi_rssi());
     cJSON_AddStringToObject(wifi, "ip", ip);
     cJSON *vpn = cJSON_AddObjectToObject(r, "vpn");
-    // Stub until Phase-2 Task 5 wires c6_vpn_* (MicroLink on the C6).
-    cJSON_AddStringToObject(vpn, "state", "idle");
-    cJSON_AddStringToObject(vpn, "vpn_ip", "0.0.0.0");
+    cJSON_AddStringToObject(vpn, "state", c6_vpn_state_str());
+    uint32_t vip = c6_vpn_ip();   // host byte order, 0 until connected
+    char vip_str[16];
+    snprintf(vip_str, sizeof(vip_str), "%u.%u.%u.%u",
+             (unsigned)(vip >> 24) & 0xff, (unsigned)(vip >> 16) & 0xff,
+             (unsigned)(vip >> 8) & 0xff, (unsigned)vip & 0xff);
+    cJSON_AddStringToObject(vpn, "vpn_ip", vip_str);
     send_json(fd, r);
+}
+
+static void cmd_vpn(int fd, cJSON *req)
+{
+    cJSON *en = cJSON_GetObjectItem(req, "enable");
+    if (!cJSON_IsBool(en)) { send_err(fd, "enable required"); return; }
+    c6_vpn_set_enabled(cJSON_IsTrue(en));
+    send_ok(fd);
 }
 
 static void cmd_mode(int fd, cJSON *req)
@@ -168,7 +181,7 @@ static void handle_line(int fd, char *line)
     else if (strcmp(c, "forget") == 0)  cmd_forget(fd, req);
     else if (strcmp(c, "list") == 0)    cmd_list(fd);
     else if (strcmp(c, "status") == 0)  cmd_status(fd);
-    else if (strcmp(c, "vpn") == 0)     send_ok(fd);   // stub until Task 5
+    else if (strcmp(c, "vpn") == 0)     cmd_vpn(fd, req);
     else if (strcmp(c, "mode") == 0)    cmd_mode(fd, req);
     else                                send_err(fd, "unknown cmd");
 
