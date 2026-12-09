@@ -3,6 +3,8 @@
 #include "deck_core_internal.h"
 #include <Wire.h>
 #include <time.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 using namespace deck;   // u8g2, SCREEN_W/H, COL_W, ROW_H, LEFT_PAD, STATUS_H, draw_status_bar, TermFont
 
@@ -106,10 +108,23 @@ static SettState ss = SS_MAIN;
 static float sett_temp_c = NAN, sett_hum = NAN;
 static uint32_t sett_last_sensor_ms = 0;
 
-// scan state
+// scan state. Task 5: scan/known data come from the C6 over the control channel
+// (c6_client), cached locally here — the old async WiFi.scanComplete() poll is
+// replaced by a single blocking c6_scan() run on the first SS_SCAN tick (so the
+// "Scanning..." frame paints before the ~1-2s call).
 static int  scan_start_ms = 0;
 static int  scan_pick = 0;
 static int  scan_top  = 0;  // top visible index
+static c6_net_t scan_nets[32];
+static int  scan_n = 0;
+static bool scan_pending = false;        // run c6_scan on the next SS_SCAN tick
+static volatile bool scan_running = false;
+static volatile bool scan_done = false;
+static volatile bool scan_failed = false;
+static char c6_known_ssids[8][33];       // SSIDs saved on the C6 (list cmd)
+static int  c6_known_n = 0;
+
+static void c6_refresh_known() { int r = c6_known(c6_known_ssids, 8); c6_known_n = (r < 0) ? 0 : r; }
 
 // password entry
 static String pass_input;
@@ -118,6 +133,7 @@ static bool   pass_show = false;
 
 // connect / result
 static uint32_t connect_start_ms = 0;
+static bool     connect_use_stored = false;   // known net: let the C6 keep its stored pass
 static String result_line1, result_line2;
 
 static void shtc3_read()
@@ -555,18 +571,21 @@ static void ss_render_wifi()
 
   u8g2->setFont(u8g2_font_7x14_tf);
   int y = 76; char buf[80];
-  bool ok = (WiFi.status() == WL_CONNECTED);
-  snprintf(buf, sizeof(buf), "Status: %s", ok ? "connected" : "not connected");
+  const c6_status_t *cs = c6_status_cached();
+  bool link = net_link_up();
+  bool ok = link && cs->wifi_up;
+  snprintf(buf, sizeof(buf), "Status: %s",
+           !link ? "no C6 link" : (ok ? "connected" : "not connected"));
   u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
   if (ok) {
-    snprintf(buf, sizeof(buf), "SSID:   %s", WiFi.SSID().c_str());
+    snprintf(buf, sizeof(buf), "SSID:   %s", cs->ssid);
     u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
-    snprintf(buf, sizeof(buf), "IP:     %s", WiFi.localIP().toString().c_str());
+    snprintf(buf, sizeof(buf), "IP:     %s", cs->ip);
     u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
-    snprintf(buf, sizeof(buf), "RSSI:   %ld dBm", (long)WiFi.RSSI());
+    snprintf(buf, sizeof(buf), "RSSI:   %d dBm", cs->rssi);
     u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
   } else {
-    snprintf(buf, sizeof(buf), "Known:  %d saved", known_count);
+    snprintf(buf, sizeof(buf), "Known:  %d saved", c6_known_n);
     u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
     y += (ROW_H + 2) * 2;
   }
@@ -591,17 +610,17 @@ static void ss_render_known()
   u8g2->drawStr(LEFT_PAD, 46, "Known networks");
   u8g2->drawHLine(0, 54, SCREEN_W);
   u8g2->setFont(u8g2_font_7x14_tf);
-  if (known_count == 0) {
-    u8g2->drawStr(LEFT_PAD, 82, "(no saved networks)");
+  const c6_status_t *cs = c6_status_cached();
+  if (c6_known_n == 0) {
+    u8g2->drawStr(LEFT_PAD, 82, net_link_up() ? "(no saved networks)" : "(no C6 link)");
   } else {
-    if (known_sel >= known_count) known_sel = known_count - 1;
+    if (known_sel >= c6_known_n) known_sel = c6_known_n - 1;
     int y = 76;
-    for (int i = 0; i < known_count; i++) {
+    for (int i = 0; i < c6_known_n; i++) {
       char line[80];
-      const char *cur = (WiFi.status() == WL_CONNECTED &&
-                         WiFi.SSID() == known[i].ssid) ? "*" : " ";
+      const char *cur = (cs->wifi_up && strcmp(cs->ssid, c6_known_ssids[i]) == 0) ? "*" : " ";
       snprintf(line, sizeof(line), "%s%s %s",
-               (i == known_sel) ? ">" : " ", cur, known[i].ssid.c_str());
+               (i == known_sel) ? ">" : " ", cur, c6_known_ssids[i]);
       u8g2->drawStr(LEFT_PAD, y, line);
       y += ROW_H + 2;
     }
@@ -614,13 +633,12 @@ static void ss_render_known()
 
 static void start_scan()
 {
-  WiFi.scanDelete();
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect(false, true);
-  delay(50);
+  if (scan_running) return;
   scan_start_ms = millis();
-  // async, show_hidden=false, passive=false, per-channel ms=500
-  WiFi.scanNetworks(true, false, false, 500);
+  scan_n = 0;
+  scan_done = false;
+  scan_failed = false;
+  scan_pending = true;      // ss_tick_scan runs the (blocking) C6 scan next frame
   scan_pick = 0; scan_top = 0;
   ss = SS_SCAN;
 }
@@ -640,16 +658,33 @@ static void ss_render_scanning()
 
 static void ss_tick_scan()
 {
-  int16_t n = WiFi.scanComplete();
-  // guard: give the driver at least ~1.5s before believing a negative result.
-  if (millis() - scan_start_ms < 1500 && n < 0) return;
-  if (n == WIFI_SCAN_RUNNING) return;
-  if (n == WIFI_SCAN_FAILED) {
+  if (scan_pending) {
+    scan_pending = false;
+    scan_running = true;
+    scan_done = false;
+    if (xTaskCreate([](void *) {
+          int n = 0;
+          bool ok = c6_scan(scan_nets, 32, &n);
+          scan_n = n;
+          scan_failed = !ok;
+          scan_running = false;
+          scan_done = true;
+          vTaskDelete(nullptr);
+        }, "wifi_scan", 6144, nullptr, 2, nullptr) != pdPASS) {
+      scan_running = false;
+      scan_failed = true;
+      scan_done = true;
+    }
+    return;                            // let the scanning frame paint
+  }
+  if (!scan_done) return;
+  scan_done = false;
+  if (scan_failed) {
     result_line1 = "Scan failed";
-    result_line2 = "check WiFi radio";
+    result_line2 = net_link_up() ? "C6 not responding" : "no C6 link";
     ss = SS_RESULT; return;
   }
-  if (n == 0) {
+  if (scan_n == 0) {
     result_line1 = "No networks found";
     result_line2 = "";
     ss = SS_RESULT; return;
@@ -659,8 +694,8 @@ static void ss_tick_scan()
 
 static void ss_render_pick()
 {
-  int n = WiFi.scanComplete();
-  if (n < 0) { ss = SS_SCAN; return; }
+  int n = scan_n;
+  if (n <= 0) { ss = SS_SCAN; return; }
 
   u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
   u8g2->setFont(u8g2_font_10x20_tf);
@@ -675,13 +710,10 @@ static void ss_render_pick()
   int y = 70;
   for (int i = scan_top; i < min(n, scan_top + max_visible); i++) {
     const char *cur    = (i == scan_pick) ? ">" : " ";
-    bool is_known      = wifi_known_index(WiFi.SSID(i)) >= 0;
-    const char *saved  = is_known ? "*" : " ";
+    const char *saved  = scan_nets[i].known ? "*" : " ";   // C6-side known flag
     char line[80];
-    snprintf(line, sizeof(line), "%s%s %-23s %3ld  %s",
-             cur, saved, WiFi.SSID(i).c_str(),
-             (long)WiFi.RSSI(i),
-             (WiFi.encryptionType(i) == WIFI_AUTH_OPEN) ? "open" : "psk");
+    snprintf(line, sizeof(line), "%s%s %-26s %3d",
+             cur, saved, scan_nets[i].ssid, scan_nets[i].rssi);
     u8g2->drawStr(LEFT_PAD, y, line);
     y += ROW_H + 2;
   }
@@ -726,8 +758,18 @@ static void ss_render_pass()
 
 static void start_connect()
 {
-  WiFi.disconnect(false, true);
-  WiFi.begin(pending_ssid.c_str(), pass_input.c_str());
+  // Tell the C6 to join (upsert + reconnect). For a known network we omit the
+  // password (connect_use_stored) so the C6 keeps its stored credential rather
+  // than overwriting it with blank. c6_connect blocks until the C6 acks the
+  // upsert; the actual association shows up in c6_status within a few seconds.
+  bool acked = c6_connect(pending_ssid.c_str(),
+                          connect_use_stored ? nullptr : pass_input.c_str());
+  if (!acked) {
+    result_line1 = "Connect failed";
+    result_line2 = net_link_up() ? "C6 rejected" : "no C6 link";
+    ss = SS_RESULT;
+    return;
+  }
   connect_start_ms = millis();
   ss = SS_CONNECT;
 }
@@ -749,19 +791,19 @@ static void ss_render_connect()
 
 static void ss_tick_connect()
 {
-  wl_status_t st = WiFi.status();
-  if (st == WL_CONNECTED) {
-    wifi_add_or_update(pending_ssid, pass_input);
+  // The C6 has the join request; watch the cached status (refreshed ~every 3s by
+  // c6_status_poll) for the C6 to associate with our SSID. The C6 stored the
+  // network on connect, so no S3-side save is needed.
+  const c6_status_t *cs = c6_status_cached();
+  if (net_link_up() && cs->wifi_up && strcmp(cs->ssid, pending_ssid.c_str()) == 0) {
     result_line1 = "Connected!";
-    result_line2 = String("IP: ") + WiFi.localIP().toString();
+    result_line2 = String("IP: ") + cs->ip;
     ss = SS_RESULT;
     return;
   }
   if (millis() - connect_start_ms > 25000) {
-    WiFi.disconnect(false, true);
     result_line1 = "Connect failed";
-    char buf[32]; snprintf(buf, sizeof(buf), "status=%d", (int)st);
-    result_line2 = String(buf);
+    result_line2 = "C6 did not associate";
     ss = SS_RESULT;
   }
 }
@@ -865,7 +907,7 @@ bool settings_key(uint8_t k)
       if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN)) { network_sel = (network_sel + 1) % SS_NETWORK_N; return true; }
       if (k == KEY_ENTER) {
         switch (network_sel) {
-          case 0: wifi_sel = 0;    ss = SS_WIFI; return true;
+          case 0: wifi_sel = 0; c6_refresh_known(); ss = SS_WIFI; return true;
           case 1:                  ss = SS_VPN;  return true;
           case 2: bt_menu_sel = 0; ss = SS_BT;   return true;
         }
@@ -964,13 +1006,13 @@ bool settings_key(uint8_t k)
       if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN)) { wifi_sel = (wifi_sel + 1) % SS_WIFI_N; }
       if (k == KEY_ENTER) {
         if (wifi_sel == 0) start_scan();
-        else if (wifi_sel == 1) { known_sel = 0; ss = SS_KNOWN; }
+        else if (wifi_sel == 1) { known_sel = 0; c6_refresh_known(); ss = SS_KNOWN; }
         else                    { ss = SS_NETWORK; }
       }
       if (k == CK_ESC) { ss = SS_NETWORK; }
       return true;
-    case SS_VPN:   // Tailscale status + toggle
-      if (k == KEY_ENTER)        { ts_set_enabled(!ts_is_enabled()); }
+    case SS_VPN:   // Tailscale status + toggle (toggle goes to the C6)
+      if (k == KEY_ENTER)        { bool on = !ts_is_enabled(); ts_set_enabled(on); }
       if (k == 'e' || k == 'E')  { ts_key_input = ""; ss = SS_TS_KEY; }
       if (k == CK_ESC)           { ss = SS_NETWORK; }
       return true;
@@ -978,7 +1020,10 @@ bool settings_key(uint8_t k)
       if (k == KEY_BKSP || k == 0x7F) {
         if (ts_key_input.length() > 0) ts_key_input.remove(ts_key_input.length() - 1);
       } else if (k == KEY_ENTER) {
-        if (ts_key_input.length() > 0) ts_set_authkey(ts_key_input.c_str());
+        if (ts_key_input.length() > 0) {
+          bool sent = ts_set_authkey(ts_key_input.c_str());
+          ts_key_sync_pending = !sent;
+        }
         ss = SS_VPN;
       } else if (k == CK_ESC) {
         ss = SS_VPN;
@@ -988,45 +1033,44 @@ bool settings_key(uint8_t k)
       return true;
     case SS_KNOWN:
       if ((k == KEY_UP || k == KEY_WHEEL_UP) && known_sel > 0) { known_sel--; }
-      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN) && known_sel < known_count - 1) { known_sel++; }
-      if ((k == KEY_BKSP || k == 0x7F) && known_count > 0) {
-        String was = known[known_sel].ssid;
-        wifi_remove(known_sel);
-        if (known_sel >= known_count) known_sel = max(0, known_count - 1);
-        if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == was) {
-          WiFi.disconnect(false, true);
-        }
+      if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN) && known_sel < c6_known_n - 1) { known_sel++; }
+      if ((k == KEY_BKSP || k == 0x7F) && c6_known_n > 0) {
+        c6_forget(c6_known_ssids[known_sel]);   // the C6 drops it + disconnects if active
+        c6_refresh_known();
+        if (known_sel >= c6_known_n) known_sel = max(0, c6_known_n - 1);
       }
       if (k == CK_ESC) { ss = SS_WIFI; }
       return true;
     case SS_SCAN:
-      if (k == CK_ESC) { WiFi.scanDelete(); ss = SS_WIFI; return true; }
+      if (k == CK_ESC) { ss = SS_WIFI; return true; }
       return true;
     case SS_PICK: {
-      int n = WiFi.scanComplete();
+      int n = scan_n;
       if ((k == KEY_UP || k == KEY_WHEEL_UP) && scan_pick > 0) { scan_pick--; }
       if ((k == KEY_DOWN || k == KEY_WHEEL_DOWN) && n > 0 && scan_pick < n - 1) { scan_pick++; }
       if (k == KEY_ENTER && n > 0) {
-        pending_ssid = WiFi.SSID(scan_pick);
-        int ki = wifi_known_index(pending_ssid);
-        if (ki >= 0) {
-          // Skip password entry — use the saved one.
-          pass_input = known[ki].pass;
-          pass_show  = false;
+        pending_ssid = scan_nets[scan_pick].ssid;
+        if (scan_nets[scan_pick].known) {
+          // Known on the C6 — reconnect without re-entering the password; the C6
+          // keeps its stored credential (c6_connect with pass omitted).
+          connect_use_stored = true;
+          pass_input = ""; pass_show = false;
           start_connect();
         } else {
+          connect_use_stored = false;
           pass_input = ""; pass_show = false;
           ss = SS_PASS;
         }
       }
       if (k == 'r' || k == 'R') { start_scan(); }
-      if (k == CK_ESC) { WiFi.scanDelete(); ss = SS_WIFI; }
+      if (k == CK_ESC) { ss = SS_WIFI; }
       return true;
     }
     case SS_PASS:
       if (k == KEY_BKSP || k == 0x7F) {
         if (pass_input.length() > 0) pass_input.remove(pass_input.length() - 1);
       } else if (k == KEY_ENTER) {
+        connect_use_stored = false;   // new/typed password
         start_connect();
       } else if (k == KEY_LEFT) {
         pass_show = !pass_show;
@@ -1037,7 +1081,9 @@ bool settings_key(uint8_t k)
       }
       return true;
     case SS_CONNECT:
-      if (k == CK_ESC) { WiFi.disconnect(false, true); ss = SS_WIFI; }
+      // The join is running on the C6; cancelling just leaves the screen (the C6
+      // keeps its own connect/reconnect policy).
+      if (k == CK_ESC) { ss = SS_WIFI; }
       return true;
     case SS_RESULT:
       if (k == KEY_ENTER || k == CK_ESC) { ss = SS_WIFI; }
@@ -1088,27 +1134,23 @@ static void ss_render_vpn()
   u8g2->setFont(u8g2_font_7x14_tf);
   int y = 78; char buf[80];
 
+  // Task 5: live state comes from the C6 (it runs the tailnet client); the deck's
+  // enabled flag is the local intent. vpn.state ∈ idle|wifi_wait|connecting|
+  // registering|connected|reconnecting|error.
+  const c6_status_t *cs = c6_status_cached();
   const char *st;
-  if      (!ts_is_enabled())              st = "disabled";
-  else if (!ts_is_configured())           st = "no auth key";
-  else if (WiFi.status() != WL_CONNECTED) st = "no wifi";
-  else if (ts_up)                         st = "up";
-  else                                    st = "connecting...";
+  if      (!net_link_up())         st = "no C6 link";
+  else if (!ts_is_enabled())       st = "disabled";
+  else if (cs->vpn_state[0])       st = cs->vpn_state;
+  else                             st = "connecting...";
   snprintf(buf, sizeof(buf), "Status: %s", st);
   u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 4;
 
-  if (ts_vpn_ip) {
-    snprintf(buf, sizeof(buf), "IP:    %u.%u.%u.%u",
-             (ts_vpn_ip >> 24) & 0xFF, (ts_vpn_ip >> 16) & 0xFF,
-             (ts_vpn_ip >> 8) & 0xFF, ts_vpn_ip & 0xFF);
-  } else {
-    snprintf(buf, sizeof(buf), "IP:    -");
-  }
+  snprintf(buf, sizeof(buf), "IP:    %s", cs->vpn_ip[0] ? cs->vpn_ip : "-");
   u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
-  snprintf(buf, sizeof(buf), "Peers: %d", ts_peer_count());
-  u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 2;
-  snprintf(buf, sizeof(buf), "Key:   %s",
-           ts_is_configured() ? "provisioned" : "via USB: ts set authkey=");
+  const char *key_status = ts_key_sync_pending ? "sync pending" :
+                           (ts_is_configured() ? "on C6" : "enter with [e]");
+  snprintf(buf, sizeof(buf), "Key:   %s", key_status);
   u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 10;
 
   u8g2->drawHLine(0, y - 8, SCREEN_W);
@@ -1142,9 +1184,10 @@ static void ss_render_about()
   snprintf(lines[n++], 40, "Flash: %d MB", (int)(ESP.getFlashChipSize() / (1024 * 1024)));
   snprintf(lines[n++], 40, "PSRAM: %d MB", (int)(ESP.getPsramSize() / (1024 * 1024)));
   snprintf(lines[n++], 40, "Heap:  %d KB free", (int)(ESP.getFreeHeap() / 1024));
-  snprintf(lines[n++], 40, "MAC:   %s", WiFi.macAddress().c_str());
-  if (WiFi.status() == WL_CONNECTED)
-    snprintf(lines[n++], 40, "IP:    %s", WiFi.localIP().toString().c_str());
+  snprintf(lines[n++], 40, "MAC:   %s", WiFi.macAddress().c_str());   // efuse base MAC
+  { const c6_status_t *cs = c6_status_cached();                        // C6's WiFi IP
+    if (net_link_up() && cs->wifi_up && cs->ip[0])
+      snprintf(lines[n++], 40, "IP:    %s", cs->ip); }
   { uint32_t s = millis() / 1000;
     snprintf(lines[n++], 40, "Uptime:%02u:%02u:%02u", s / 3600, (s / 60) % 60, s % 60); }
   snprintf(lines[n++], 40, "Screen: ST7305 400x300");

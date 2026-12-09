@@ -135,6 +135,10 @@ void wifi_rebuild_multi();
 // the S3 native WiFi driver on the boot path; net_link_start()/net_link_up().
 #include "net_link.h"
 
+// c6_client.cpp — control-channel client to the C6 (Task 5): WiFi scan/connect/
+// known + Tailscale status/toggle + cached status for the status bar / deck::wifi_*.
+#include "c6_client.h"
+
 // tailscale.cpp — Tailscale client (Task 4: MicroLink moved to the C6; the S3-side
 // data path is stubbed until Task 6 wires SSH->tailnet over the eppp link)
 struct microlink_s;               // opaque MicroLink handle (see microlink.h)
@@ -149,9 +153,11 @@ struct microlink_s *ts_handle();  // for app-ssh: reach the MicroLink instance
 uint32_t ts_resolve(const char *host);  // MagicDNS/name -> VPN IP (0 if unknown)
 bool ts_is_enabled();
 bool ts_is_configured();
+extern bool ts_key_sync_pending;
 int  ts_peer_count();
 void ts_set_enabled(bool on);     // Settings toggle
-void ts_set_authkey(const char *k); // Settings auth-key entry
+bool ts_set_authkey(const char *k); // saves locally; true iff C6 acknowledged
+void ts_sync_c6();                 // retries local auth-key provisioning in background
 
 // ble.cpp
 extern BleKeyboard ble_kbd;

@@ -126,6 +126,7 @@ void deck_loop()
   };
 
   ts_serial_poll();          // USB-serial provisioning: "ts set authkey=..", "ts on/off/show"
+  c6_status_poll();          // refresh cached C6 WiFi/VPN status (self-gated to ~3s)
   sysmon_sample();           // CPU-load estimate (self-gated to ~500ms windows)
 
   // Scroll wheel: synthesize K_UP / K_DOWN per rotation step, K_ENTER on click.

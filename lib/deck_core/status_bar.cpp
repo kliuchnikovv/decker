@@ -53,9 +53,13 @@ void draw_status_bar()
   u8g2->setDrawColor(1);
 
   int lx;   // running x just past the left-side text (for the optional sysmon readout)
-  bool ok = (WiFi.status() == WL_CONNECTED);
+  // Task 5: signal + SSID come from the C6's association, cached over the control
+  // channel (deck::wifi_* read the same cache). "Connected" requires both the C6
+  // on WiFi and our link to it up.
+  const c6_status_t *st = c6_status_cached();
+  bool ok = net_link_up() && st->wifi_up;
   if (ok) {
-    long rssi = WiFi.RSSI();
+    long rssi = st->rssi;
     int bars = (rssi >= -55) ? 4 : (rssi >= -65) ? 3 : (rssi >= -75) ? 2 : 1;
     int bx = 4, by = STATUS_H - 4;
     for (int i = 0; i < 4; i++) {
@@ -64,14 +68,15 @@ void draw_status_bar()
       else          u8g2->drawFrame(bx + i * 4, by - bh, 3, bh);
     }
     u8g2->setFont(u8g2_font_6x10_tf);
-    String s = WiFi.SSID();
+    String s = String(st->ssid);
     if ((int)s.length() > 14) s = s.substring(0, 14);
     u8g2->drawStr(26, STATUS_H - 5, s.c_str());
     lx = 26 + u8g2->getStrWidth(s.c_str()) + 6;
   } else {
     u8g2->setFont(u8g2_font_6x10_tf);
-    u8g2->drawStr(4, STATUS_H - 5, "no wifi");
-    lx = 4 + u8g2->getStrWidth("no wifi") + 6;
+    const char *msg = net_link_up() ? "no wifi" : "no link";
+    u8g2->drawStr(4, STATUS_H - 5, msg);
+    lx = 4 + u8g2->getStrWidth(msg) + 6;
   }
 
   // Network glyphs sit together on the left, just past the SSID, growing right:

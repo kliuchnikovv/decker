@@ -133,13 +133,12 @@ void wifi_serial_exec(const String &line)
 }
 
 namespace deck {
-  // Task 4: these used to read the S3's own WiFi radio; the radio now lives on
-  // the C6. "Connected" == the eppp uplink to the C6 is up. RSSI/SSID describe
-  // the C6's WiFi association, which the S3 cannot see locally — they return
-  // placeholders until Task 5 surfaces the C6's status over the control channel.
-  bool wifi_connected() { return net_link_up(); }
-  int  wifi_rssi()      { return 0; }
-  String wifi_ssid()    { return net_link_up() ? String("C6-link") : String(); }
+  // Task 5: the WiFi radio lives on the C6; these reflect the C6's association as
+  // reported over the control channel and cached by c6_status_poll() (refreshed in
+  // the core loop). "Connected" means the C6 is on WiFi AND our link to it is up.
+  bool wifi_connected() { return net_link_up() && c6_status_cached()->wifi_up; }
+  int  wifi_rssi()      { return c6_status_cached()->rssi; }
+  String wifi_ssid()    { return String(c6_status_cached()->ssid); }
 
   Preferences nvs_open(const char *ns, bool readonly)
   {

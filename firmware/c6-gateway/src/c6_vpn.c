@@ -54,6 +54,10 @@
 static const char *TAG = "c6-vpn";
 
 static microlink_t *s_ml;
+static microlink_udp_socket_t *s_udp;
+static microlink_udp_rx_cb_t s_udp_cb;
+static void *s_udp_cb_arg;
+static SemaphoreHandle_t s_udp_lock;
 static bool         s_enabled = true;
 static char         s_auth_key[192];   // tskey-auth-... with headroom; never logged
 static char         s_dev_name[64];
@@ -105,11 +109,23 @@ static void vpn_start_task(void *arg)
 
 void c6_vpn_start(const char *auth_key)
 {
+    if (!s_udp_lock) s_udp_lock = xSemaphoreCreateMutex();
+    nvs_handle_t cfg;
+    uint8_t enabled = 1;
+    if (nvs_open("c6cfg", NVS_READONLY, &cfg) == ESP_OK) {
+        nvs_get_u8(cfg, "tsen", &enabled);
+        nvs_close(cfg);
+    }
+    s_enabled = enabled != 0;
     // Resolve the auth-key: explicit arg wins, else NVS c6cfg/tskey. Never log it.
     if (auth_key && auth_key[0]) {
         strlcpy(s_auth_key, auth_key, sizeof(s_auth_key));
     } else {
         nvs_get_cfg_str("tskey", s_auth_key, sizeof(s_auth_key));
+    }
+    if (!s_enabled) {
+        ESP_LOGI(TAG, "VPN disabled in NVS");
+        return;
     }
     // Optional device hostname on the tailnet (NVS c6cfg/dev); default otherwise.
     nvs_get_cfg_str("dev", s_dev_name, sizeof(s_dev_name));
@@ -137,13 +153,98 @@ const char *c6_vpn_state_str(void)
     return names[st];
 }
 
+bool c6_vpn_is_enabled(void) { return s_enabled; }
+bool c6_vpn_has_auth_key(void) { return s_auth_key[0] != '\0'; }
+
 uint32_t c6_vpn_ip(void)
 {
     return s_ml ? microlink_get_vpn_ip(s_ml) : 0;
 }
 
+microlink_t *c6_vpn_handle(void)
+{
+    return s_enabled ? s_ml : NULL;
+}
+
+static void vpn_restart_task(void *arg)
+{
+    (void)arg;
+    if (s_udp_lock) xSemaphoreTake(s_udp_lock, portMAX_DELAY);
+    if (s_udp) { microlink_udp_close(s_udp); s_udp = NULL; }
+    if (s_udp_lock) xSemaphoreGive(s_udp_lock);
+    if (s_ml) {
+        microlink_stop(s_ml);
+        microlink_destroy(s_ml);
+        s_ml = NULL;
+    }
+    s_enabled = true;
+    c6_vpn_start(NULL);
+    vTaskDelete(NULL);
+}
+
+bool c6_vpn_set_auth_key(const char *auth_key)
+{
+    if (!auth_key || !auth_key[0] || strlen(auth_key) >= sizeof(s_auth_key)) return false;
+    nvs_handle_t h;
+    if (nvs_open("c6cfg", NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t e = nvs_set_str(h, "tskey", auth_key);
+    if (e == ESP_OK) e = nvs_set_u8(h, "tsen", 1);
+    if (e == ESP_OK) e = nvs_commit(h);
+    nvs_close(h);
+    if (e != ESP_OK) return false;
+
+    strlcpy(s_auth_key, auth_key, sizeof(s_auth_key));
+    if (xTaskCreate(vpn_restart_task, "c6vpn_restart", 6144, NULL, 5, NULL) != pdPASS)
+        return false;
+    return true;
+}
+
+static microlink_udp_socket_t *vpn_udp_get_locked(void)
+{
+    if (!s_enabled || !s_ml || !microlink_is_connected(s_ml)) return NULL;
+    if (!s_udp) {
+        s_udp = microlink_udp_create(s_ml, 0);
+        if (s_udp && s_udp_cb)
+            microlink_udp_set_rx_callback(s_udp, s_udp_cb, s_udp_cb_arg);
+    }
+    return s_udp;
+}
+
+esp_err_t c6_vpn_udp_set_rx_callback(microlink_udp_rx_cb_t cb, void *user_data)
+{
+    if (!s_udp_lock) s_udp_lock = xSemaphoreCreateMutex();
+    if (!s_udp_lock) return ESP_ERR_NO_MEM;
+    xSemaphoreTake(s_udp_lock, portMAX_DELAY);
+    s_udp_cb = cb;
+    s_udp_cb_arg = user_data;
+    microlink_udp_socket_t *sock = vpn_udp_get_locked();
+    esp_err_t e = sock ? microlink_udp_set_rx_callback(sock, cb, user_data) : ESP_ERR_INVALID_STATE;
+    xSemaphoreGive(s_udp_lock);
+    return e;
+}
+
+esp_err_t c6_vpn_udp_send(uint32_t dest_ip, uint16_t dest_port,
+                          const void *data, size_t len)
+{
+    if (!data || !len || len > 1400) return ESP_ERR_INVALID_ARG;
+    if (!s_udp_lock) s_udp_lock = xSemaphoreCreateMutex();
+    if (!s_udp_lock) return ESP_ERR_NO_MEM;
+    xSemaphoreTake(s_udp_lock, portMAX_DELAY);
+    microlink_udp_socket_t *sock = vpn_udp_get_locked();
+    esp_err_t e = sock ? microlink_udp_send(sock, dest_ip, dest_port, data, len)
+                       : ESP_ERR_INVALID_STATE;
+    xSemaphoreGive(s_udp_lock);
+    return e;
+}
+
 void c6_vpn_set_enabled(bool on)
 {
+    nvs_handle_t h;
+    if (nvs_open("c6cfg", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "tsen", on ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
     if (on) {
         s_enabled = true;
         if (!s_ml) {
@@ -153,6 +254,9 @@ void c6_vpn_set_enabled(bool on)
         }
     } else {
         s_enabled = false;
+        if (s_udp_lock) xSemaphoreTake(s_udp_lock, portMAX_DELAY);
+        if (s_udp) { microlink_udp_close(s_udp); s_udp = NULL; }
+        if (s_udp_lock) xSemaphoreGive(s_udp_lock);
         if (s_ml) microlink_stop(s_ml);  // state reported as "idle" while disabled
     }
 }

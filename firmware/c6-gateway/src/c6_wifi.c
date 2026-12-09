@@ -32,6 +32,7 @@ static esp_netif_t      *s_sta_netif;
 static SemaphoreHandle_t s_scan_mtx;   // serializes scans (task vs control chan)
 static SemaphoreHandle_t s_known_mtx;  // guards s_known / NVS mutation
 static volatile bool     s_connected;
+static char              s_connect_target[33];
 
 // ---- NVS store (byte-compatible with S3 lib/deck_core/wifi.cpp) ------------
 
@@ -116,18 +117,59 @@ esp_err_t c6_wifi_forget(const char *ssid)
 {
     if (!ssid) return ESP_ERR_INVALID_ARG;
     esp_err_t r = ESP_ERR_NVS_NOT_FOUND;
+    bool disconnect = false;
+    bool cancel_target = false;
+    wifi_ap_record_t rec;
+    if (s_connected && esp_wifi_sta_get_ap_info(&rec) == ESP_OK &&
+        strcmp((const char *)rec.ssid, ssid) == 0)
+        disconnect = true;
     xSemaphoreTake(s_known_mtx, portMAX_DELAY);
     for (int i = 0; i < s_known_count; i++) {
         if (strcmp(s_known[i].ssid, ssid) == 0) {
             for (int j = i + 1; j < s_known_count; j++) s_known[j - 1] = s_known[j];
             s_known_count--;
+            if (strcmp(s_connect_target, ssid) == 0) {
+                s_connect_target[0] = '\0';
+                cancel_target = true;
+            }
             wifi_persist();
             r = ESP_OK;
             break;
         }
     }
     xSemaphoreGive(s_known_mtx);
+    if (r == ESP_OK && (disconnect || cancel_target)) esp_wifi_disconnect();
     return r;
+}
+
+esp_err_t c6_wifi_connect(const char *ssid, const char *pass)
+{
+    if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
+    if (pass) {
+        esp_err_t e = c6_wifi_add(ssid, pass);
+        if (e != ESP_OK) return e;
+    }
+
+    wifi_config_t wc = {0};
+    esp_err_t e = ESP_ERR_NVS_NOT_FOUND;
+    xSemaphoreTake(s_known_mtx, portMAX_DELAY);
+    for (int i = 0; i < s_known_count; i++) {
+        if (strcmp(s_known[i].ssid, ssid) == 0) {
+            strlcpy((char *)wc.sta.ssid, ssid, sizeof(wc.sta.ssid));
+            strlcpy((char *)wc.sta.password, s_known[i].pass, sizeof(wc.sta.password));
+            strlcpy(s_connect_target, ssid, sizeof(s_connect_target));
+            // Serialize config/connect with forget() under the same mutex. If
+            // forget wins afterward, it clears the target and disconnects us.
+            esp_wifi_disconnect();
+            e = esp_wifi_set_config(WIFI_IF_STA, &wc);
+            if (e == ESP_OK) e = esp_wifi_connect();
+            if (e != ESP_OK) s_connect_target[0] = '\0';
+            break;
+        }
+    }
+    xSemaphoreGive(s_known_mtx);
+    if (e != ESP_OK) ESP_LOGW(TAG, "requested connect failed: %s", esp_err_to_name(e));
+    return e;
 }
 
 int c6_wifi_list(c6_wifi_entry_t *out, int max)
@@ -263,6 +305,18 @@ static void autoconnect_task(void *arg)
 {
     for (;;) {
         if (!s_connected) {
+            char target[33] = {0};
+            xSemaphoreTake(s_known_mtx, portMAX_DELAY);
+            strlcpy(target, s_connect_target, sizeof(target));
+            // Hold the list lock through connect(): forget() cannot clear a
+            // target after this snapshot but before we issue the stale retry.
+            if (target[0] && strcmp(target, s_connect_target) == 0)
+                esp_wifi_connect();
+            xSemaphoreGive(s_known_mtx);
+            if (target[0]) {
+                vTaskDelay(pdMS_TO_TICKS(5000));
+                continue;
+            }
             bool have_known;
             xSemaphoreTake(s_known_mtx, portMAX_DELAY);
             have_known = s_known_count > 0;
@@ -283,6 +337,12 @@ static void wifi_evt(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         s_connected = true;
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
+        xSemaphoreTake(s_known_mtx, portMAX_DELAY);
+        wifi_ap_record_t rec;
+        if (esp_wifi_sta_get_ap_info(&rec) == ESP_OK &&
+            strcmp(s_connect_target, (const char *)rec.ssid) == 0)
+            s_connect_target[0] = '\0';
+        xSemaphoreGive(s_known_mtx);
         ESP_LOGI(TAG, "WiFi up: ip=" IPSTR, IP2STR(&e->ip_info.ip));
     }
 }

@@ -59,12 +59,12 @@
 ### Settings
 Меню с иконками (верхний уровень): WiFi, VPN, Bluetooth, Sensors,
 Battery, **Screen**, Time zone, About.
-- **WiFi** — статус + `Scan & connect` / `Known networks`.
-  Скан асинхронный, список сетей помечает уже сохранённые `*` и
-  подключается без запроса пароля. Хранение — `Preferences` "wifi"
-  (до 8 сетей). Автоконнект при boot и каждые 10 сек через `WiFiMulti`.
-- **VPN** — WireGuard on/off. Ключи провижинятся по USB-serial
-  (`wg set ...`), хранение в NVS.
+- **WiFi** — радио и список известных сетей находятся на C6. Дека управляет
+  ими через PPP control-канал: `Scan & connect` / `Known networks`, RSSI и IP.
+  Пароли хранятся в NVS C6; скан выполняется в фоновой задаче.
+- **VPN** — Tailscale/MicroLink работает на C6; экран показывает состояние,
+  tailnet-IP, позволяет переключать VPN и вводить auth-key. SSH TCP к tailnet
+  проходит через C6 proxy; LAN/интернет идут обычным PPP-маршрутом.
 - **Bluetooth** — BLE-клавиатура: имя устройства, master-toggle,
   forget pairings. NVS.
 - **Sensors** — температура/влажность с SHTC3 + uptime.
@@ -175,7 +175,8 @@ NTP через `configTime()` при загрузке, часовой пояс �
 - **Батарея** — GPIO4 ADC, калибровка не сделана (не знаю точный делитель)
 - **Alt-screen у Claude Code** — TUI работает, но Claude не переключается в
   `?1049`, поэтому `starship prompt` виден поверх интерфейса
-- **Tailscale/WireGuard** — отложено; пока только локальная сеть
+- **Mosh по tailnet** — требуется аппаратно проверить UDP-путь через C6; SSH
+  bootstrap использует C6 TCP proxy.
 - **OTA-обновление по WiFi** — не сделано
 - **PCF85063 RTC** — не задействован (полагаемся на NTP)
 - **Аудио (ES8311/ES7210, микрофоны)** — не задействовано

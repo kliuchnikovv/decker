@@ -7,6 +7,9 @@
 #pragma once
 
 #include "esp_netif.h"
+#include "microlink.h"
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,6 +19,11 @@ extern "C" {
 // (default 192.168.11.1) port 7777. Call after the eppp link is up. Spawns a
 // listener task; non-blocking.
 void c6_control_start(esp_netif_t *eppp_netif);
+
+// MicroLink callback for the single active tailnet Mosh UDP session.
+void c6_control_mosh_udp_rx(microlink_udp_socket_t *sock, uint32_t src_ip,
+                            uint16_t src_port, const uint8_t *data,
+                            size_t len, void *user_data);
 
 #ifdef __cplusplus
 }

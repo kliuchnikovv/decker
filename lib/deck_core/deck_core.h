@@ -80,6 +80,7 @@ namespace deck {
   int    vpn_tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms);
   bool   vpn_is_up();                    // connected to the tailnet right now
   bool   vpn_is_tailnet_ip(uint32_t ip); // ip in 100.64.0.0/10 (host byte order)
+  bool   vpn_resolve_tailnet(const char *hostname, uint32_t *ip_host_order);
 
   // Serialize an esp-sha-heavy SSH/TLS handshake against the DERP TLS handshake
   // (one hardware SHA; concurrent handshakes exhaust its DMA scratch). Wrap the

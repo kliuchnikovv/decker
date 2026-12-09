@@ -31,6 +31,7 @@ void c6_wifi_start(void);
 // Known-network management (persisted to NVS; mirrors wifi_add_or_update /
 // wifi_remove). c6_wifi_add upserts and evicts the oldest when full.
 esp_err_t c6_wifi_add(const char *ssid, const char *pass);
+esp_err_t c6_wifi_connect(const char *ssid, const char *pass);
 esp_err_t c6_wifi_forget(const char *ssid);
 // Copy known entries (passwords included — internal use; the control channel
 // must NOT leak passwords, so it uses only the ssid field). Returns the count.

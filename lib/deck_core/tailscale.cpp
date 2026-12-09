@@ -2,30 +2,57 @@
 // C6 gateway, not the S3. The S3 keeps only the on-device config (auth key/device
 // name in NVS "ts") + its USB-serial provisioning, so a key can still be entered
 // here and handed to the C6 over the control channel (Task 5). The SSH->tailnet
-// data path (vpn_tcp_connect) is DEFERRED to Task 6, where it is re-wired to run
-// over the eppp link to the C6's tunnel; until then it reports "down" and the
-// crypto-handshake lock is a no-op (there is no local DERP TLS to serialize
-// against anymore). app-ssh falls back to a direct connect() for non-tailnet
-// hosts, which reach the LAN/internet through the eppp default route.
+// TCP sessions are opened through the C6 control-channel proxy; tailnet Mosh
+// UDP uses the C6 MicroLink UDP API through the link-local UDP endpoint. The
+// deck retains only the UI/configuration and PPP link.
 #include "deck_core_internal.h"
 #include <time.h>
 #include <esp_heap_caps.h>
+#include <lwip/sockets.h>
+#include <stdio.h>
+#include "esp_rom_crc.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
-bool     ts_up = false;     // tailnet connectivity (S3-local view; always false now)
-uint32_t ts_vpn_ip = 0;     // our 100.x address — unknown to the S3 until Task 5
+bool     ts_up = false;
+uint32_t ts_vpn_ip = 0;
 
 static bool   ts_enabled = false;
 static String ts_authkey;
 static String ts_devname;
+static uint32_t ts_c6_key_crc;
+static bool ts_c6_key_synced;
+static SemaphoreHandle_t ts_key_sync_mtx;
+bool ts_key_sync_pending;
+
+static uint32_t ts_authkey_crc()
+{
+  return ts_authkey.length()
+      ? esp_rom_crc32_le(0, (const uint8_t *)ts_authkey.c_str(), ts_authkey.length())
+      : 0;
+}
+
+static void ts_mark_c6_key_synced()
+{
+  ts_c6_key_crc = ts_authkey_crc();
+  ts_c6_key_synced = true;
+  ts_key_sync_pending = false;
+  ts_cfg_save();
+}
 
 void ts_cfg_load()
 {
+  if (!ts_key_sync_mtx) ts_key_sync_mtx = xSemaphoreCreateMutex();
   Preferences prefs;
   prefs.begin("ts", true);
   ts_enabled = prefs.getBool("en", false);
   ts_authkey = prefs.getString("authkey", "");
   ts_devname = prefs.getString("name", "");
+  ts_c6_key_crc = prefs.getUInt("c6crc", 0);
+  ts_c6_key_synced = prefs.getBool("c6sync", false);
   prefs.end();
+  ts_key_sync_pending = ts_authkey.length() &&
+      (!ts_c6_key_synced || ts_c6_key_crc != ts_authkey_crc());
 }
 void ts_cfg_save()
 {
@@ -34,6 +61,8 @@ void ts_cfg_save()
   prefs.putBool("en", ts_enabled);
   prefs.putString("authkey", ts_authkey);
   prefs.putString("name", ts_devname);
+  prefs.putUInt("c6crc", ts_c6_key_crc);
+  prefs.putBool("c6sync", ts_c6_key_synced);
   prefs.end();
 }
 
@@ -45,16 +74,69 @@ static bool ts_configured() { return ts_authkey.length() > 0; }
 void ts_ensure()   {}
 void ts_teardown() { ts_up = false; ts_vpn_ip = 0; }
 
-// app-ssh handle/resolve: no local tailnet instance on the S3 now.
+// app-ssh legacy handle/resolve: no local tailnet instance on the S3.
 struct microlink_s *ts_handle()           { return nullptr; }
 uint32_t            ts_resolve(const char *) { return 0; }
 
 namespace deck {
-  // Data path: DEFERRED to Task 6 (SSH->tailnet over the eppp link to the C6).
-  bool vpn_is_up() { return ts_up; }   // false until Task 6 + C6 status wire-up
+  bool vpn_is_up() {
+    const c6_status_t *st = c6_status_cached();
+    return net_link_up() && strcmp(st->vpn_state, "connected") == 0;
+  }
   bool vpn_is_tailnet_ip(uint32_t ip) { return (ip & 0xFFC00000u) == 0x64400000u; } // 100.64.0.0/10
-  int  vpn_tcp_connect(uint32_t /*ip*/, uint16_t /*port*/, uint32_t /*timeout_ms*/) {
-    return -1;   // Task 6: open via the C6 tunnel over eppp
+  bool vpn_resolve_tailnet(const char *hostname, uint32_t *ip_host_order) {
+    return vpn_is_up() && c6_resolve_tailnet(hostname, ip_host_order) &&
+           vpn_is_tailnet_ip(*ip_host_order);
+  }
+  int vpn_tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms) {
+    if (!vpn_is_up() || !vpn_is_tailnet_ip(ip) || port == 0) return -1;
+
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) return -1;
+    uint32_t wait_ms = timeout_ms ? timeout_ms : 20000;
+    struct timeval tv = { (long)(wait_ms / 1000), (long)((wait_ms % 1000) * 1000) };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in gateway = {};
+    gateway.sin_family = AF_INET;
+    gateway.sin_port = htons(7777);
+    gateway.sin_addr.s_addr = inet_addr("192.168.11.1");
+    if (connect(fd, (struct sockaddr *)&gateway, sizeof(gateway)) != 0) {
+      close(fd);
+      return -1;
+    }
+
+    char request[96];
+    int len = snprintf(request, sizeof(request), "{\"cmd\":\"proxy\",\"ip\":%u,\"port\":%u}\n",
+                       (unsigned)ip, (unsigned)port);
+    int sent = 0;
+    while (sent < len) {
+      int n = send(fd, request + sent, len - sent, 0);
+      if (n <= 0) { close(fd); return -1; }
+      sent += n;
+    }
+
+    char response[96];
+    size_t got = 0;
+    while (got < sizeof(response) - 1) {
+      char ch;
+      int n = recv(fd, &ch, 1, 0);
+      if (n <= 0) { close(fd); return -1; }
+      if (ch == '\n') break;
+      if (ch != '\r') response[got++] = ch;
+    }
+    response[got] = '\0';
+    if (strcmp(response, "{\"ok\":true}") != 0) {
+      close(fd);
+      return -1;
+    }
+    struct timeval no_timeout = {};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &no_timeout, sizeof(no_timeout));
+    // The fd now carries a raw proxied TCP stream and is handed to libssh or the
+    // mosh SSH bootstrap, which owns and closes it.
+    return fd;
   }
   // No local DERP TLS handshake to serialize against anymore -> no-op. app-ssh
   // still passes these to the session; they must remain callable.
@@ -64,18 +146,41 @@ namespace deck {
 
 // For the Settings screen (values are S3-local config; live status arrives via
 // the C6 control channel in Task 5).
-bool ts_is_enabled()    { return ts_enabled; }
-bool ts_is_configured() { return ts_configured(); }
+bool ts_is_enabled()    { return net_link_up() ? c6_status_cached()->vpn_enabled : ts_enabled; }
+bool ts_is_configured() {
+  return net_link_up() ? c6_status_cached()->vpn_has_key : ts_configured();
+}
 int  ts_peer_count()    { return 0; }
 void ts_set_enabled(bool on)
 {
   ts_enabled = on;
-  ts_cfg_save();   // Task 5: also push the toggle to the C6 over the control channel
-}
-void ts_set_authkey(const char *k)   // from the on-device Settings entry
-{
-  ts_authkey = k ? k : "";
   ts_cfg_save();
+  c6_vpn_enable(on);
+}
+bool ts_set_authkey(const char *k)   // from the on-device Settings entry
+{
+  if (!ts_key_sync_mtx || xSemaphoreTake(ts_key_sync_mtx, pdMS_TO_TICKS(10000)) != pdTRUE)
+    return false;
+  ts_authkey = k ? k : "";
+  ts_key_sync_pending = ts_authkey.length() &&
+      (!ts_c6_key_synced || ts_c6_key_crc != ts_authkey_crc());
+  ts_cfg_save();
+  bool sent = ts_authkey.length() && c6_vpn_set_auth_key(ts_authkey.c_str());
+  if (sent) ts_mark_c6_key_synced();
+  else ts_key_sync_pending = ts_authkey.length() > 0;
+  xSemaphoreGive(ts_key_sync_mtx);
+  return sent;
+}
+
+void ts_sync_c6()
+{
+  if (!ts_key_sync_mtx || xSemaphoreTake(ts_key_sync_mtx, 0) != pdTRUE) return;
+  if (!ts_authkey.length() || (!ts_key_sync_pending && c6_status_cached()->vpn_has_key)) {
+    xSemaphoreGive(ts_key_sync_mtx);
+    return;
+  }
+  if (c6_vpn_set_auth_key(ts_authkey.c_str())) ts_mark_c6_key_synced();
+  xSemaphoreGive(ts_key_sync_mtx);
 }
 
 // --- USB-serial provisioning: "ts set authkey=.. name=.." | on | off | show | clear ---
@@ -100,8 +205,8 @@ static void ts_serial_exec(const String &line)
       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     return;
   }
-  if (rest == "on")    { ts_enabled = true;  ts_cfg_save(); Serial.println("[ts] enabled");  return; }
-  if (rest == "off")   { ts_enabled = false; ts_cfg_save(); Serial.println("[ts] disabled"); return; }
+  if (rest == "on")    { ts_set_enabled(true);  Serial.println("[ts] enabled");  return; }
+  if (rest == "off")   { ts_set_enabled(false); Serial.println("[ts] disabled"); return; }
   if (rest == "clear") { ts_authkey = ""; ts_devname = ""; ts_enabled = false; ts_cfg_save();
                          Serial.println("[ts] cleared"); return; }
   if (rest.startsWith("set")) {
@@ -119,6 +224,7 @@ static void ts_serial_exec(const String &line)
       start = sp + 1;
     }
     ts_cfg_save();
+    if (ts_authkey.length()) ts_set_authkey(ts_authkey.c_str());
     Serial.println("[ts] saved (use 'ts on' to enable)");
     return;
   }

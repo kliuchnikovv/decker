@@ -118,6 +118,16 @@ struct App {
 
 **Сеть:**
 - `deck::wifi_connected()`, `deck::wifi_rssi()`, `deck::wifi_ssid()`.
+- `deck_core/net_link` поднимает PPP-клиент по SPI к C6; PPP даёт основной
+  маршрут для LAN/интернета и освобождает S3 от WiFi-радиостека.
+- `deck_core/c6_client` управляет WiFi и Tailscale на C6 через line-framed
+  JSON/TCP на `192.168.11.1:7777`. Доступ link-local, сервер принимает только
+  PPP peer. Скан/status опрашиваются в фоне.
+- SSH к tailnet-IP открывается через TCP proxy в C6 control-channel; C6
+  вызывает MicroLink TCP API и проксирует байтовый поток в SSH fd. Tailscale
+  auth-key передаётся по PPP и хранится в NVS C6.
+- Mosh использует отдельный UDP transport; его tailnet-маршрут ещё требует
+  полевой проверки на C6↔S3 соединении.
 
 **NVS:**
 - `deck::nvs_open(ns, readonly)` — каждое приложение открывает СВОЙ
