@@ -35,6 +35,20 @@
 //   the tunnel reaches ML_STATE_CONNECTED on WiFi and the control channel
 //   reports live vpn.state / vpn_ip. The end-to-end 100.x splice lands with
 //   Phase-3 Task 6 + the hardware gate.
+//
+// SECURITY — forward isolation (automated review, MEDIUM, unintended IP
+// forwarding). CONFIG_LWIP_IP_FORWARD=y (needed for the eppp<->WiFi NAPT path)
+// plus the WG lwIP netif means lwIP could, in principle, forward tailnet->LAN
+// (WG->WiFi) or inbound WG packets whose inner dest is not the C6's own VPN IP.
+// That is NOT intended: WG traffic is handled by MicroLink's own sockets, never
+// by ip_forward, so forwarding to/from the WG netif should be denied outright.
+// The exploit path (an eppp<->WG route) is not wired yet — the data-path above
+// is deliberately a userspace socket proxy — so there is no WG forwarding path
+// in this build. The hook (LWIP_HOOK_IP4_CANFORWARD denying any forward whose
+// src or dest netif is the WG netif; allow only the explicit eppp<->WiFi NAPT
+// pair) MUST be added together with the data-path wiring (Phase-3 Task 6), when
+// forwarding to/from WG is actually enabled and testable on the soldered bench.
+// Tracked as a required part of that task, not optional hardening.
 // ===========================================================================
 
 static const char *TAG = "c6-vpn";
