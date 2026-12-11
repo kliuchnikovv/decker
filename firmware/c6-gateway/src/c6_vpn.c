@@ -210,6 +210,30 @@ static microlink_udp_socket_t *vpn_udp_get_locked(void)
     return s_udp;
 }
 
+/* Create the tailnet UDP socket as soon as the tunnel is up, so the first
+ * mosh packet does not have to race the socket creation. Without this the
+ * deck's first mosh packets were dropped with ESP_ERR_INVALID_STATE (the
+ * socket did not exist yet) and the mosh session started several seconds
+ * late. */
+void c6_vpn_udp_ensure_socket(void)
+{
+    if (!s_udp_lock) s_udp_lock = xSemaphoreCreateMutex();
+    if (!s_udp_lock) return;
+    xSemaphoreTake(s_udp_lock, portMAX_DELAY);
+    vpn_udp_get_locked();
+    xSemaphoreGive(s_udp_lock);
+}
+
+bool c6_vpn_udp_ready(void)
+{
+    if (!s_udp_lock) s_udp_lock = xSemaphoreCreateMutex();
+    if (!s_udp_lock) return false;
+    xSemaphoreTake(s_udp_lock, portMAX_DELAY);
+    bool ready = (s_udp != NULL);
+    xSemaphoreGive(s_udp_lock);
+    return ready;
+}
+
 esp_err_t c6_vpn_udp_set_rx_callback(microlink_udp_rx_cb_t cb, void *user_data)
 {
     if (!s_udp_lock) s_udp_lock = xSemaphoreCreateMutex();

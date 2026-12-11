@@ -85,6 +85,19 @@ static void mosh_udp_task(void *arg)
     s_mosh_fd = fd;
     xSemaphoreGive(s_mosh_lock);
     ESP_LOGI(TAG, "Mosh UDP proxy listening on :%d", MOSH_UDP_PORT);
+
+    /* Make sure the tailnet UDP socket exists as soon as the tunnel is up.
+     * It is created lazily on the first send otherwise, so the deck's first
+     * mosh packets were dropped with ESP_ERR_INVALID_STATE and the session
+     * started several seconds late. Retry here — the tunnel may still be
+     * coming up when this task starts. */
+    for (;;) {
+        c6_vpn_udp_ensure_socket();
+        if (c6_vpn_udp_ready()) break;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    ESP_LOGI(TAG, "Mosh UDP: tailnet socket ready");
+
     uint8_t packet[1406];
     for (;;) {
         struct sockaddr_in peer;

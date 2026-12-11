@@ -36,5 +36,11 @@ esp_err_t c6_vpn_udp_send(uint32_t dest_ip, uint16_t dest_port,
                           const void *data, size_t len);
 esp_err_t c6_vpn_udp_set_rx_callback(microlink_udp_rx_cb_t cb, void *user_data);
 
+// Create the tailnet UDP socket if the tunnel is up (no-op otherwise), and
+// report whether it exists. The socket is otherwise created lazily on the
+// first send, which drops the deck's first mosh packets.
+void c6_vpn_udp_ensure_socket(void);
+bool c6_vpn_udp_ready(void);
+
 // Runtime enable/disable for the control-channel `vpn` command.
 void c6_vpn_set_enabled(bool on);
