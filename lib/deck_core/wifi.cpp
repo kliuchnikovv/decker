@@ -132,6 +132,10 @@ void wifi_serial_exec(const String &line)
   Serial.println("[wifi] cmds: set ssid= pass= | list | show | clear");
 }
 
+// The USB-serial line reader lives in core_main.cpp (serial_poll): it owns the
+// single Serial reader and dispatches each complete line to every consumer.
+void wifi_serial_exec_line(const String &line) { wifi_serial_exec(line); }
+
 namespace deck {
   // Task 5: the WiFi radio lives on the C6; these reflect the C6's association as
   // reported over the control channel and cached by c6_status_poll() (refreshed in

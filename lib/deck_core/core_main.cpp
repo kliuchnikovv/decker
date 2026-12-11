@@ -5,6 +5,40 @@
 #include <libssh_esp32.h>
 #include <esp_sleep.h>            // light/deep sleep + wake sources
 #include <driver/gpio.h>          // gpio_wakeup_enable for light-sleep button wake
+#include <string.h>
+#include <strings.h>
+#include <stdlib.h>
+
+// USB-serial app control (defined at the bottom of this file).
+static void app_serial_exec(const String &line);
+void ts_serial_exec_line(const String &line);
+void wifi_serial_exec_line(const String &line);
+void ssh_serial_exec_line(const String &line);
+
+// --- single USB-serial line reader -----------------------------------------
+// One reader owns Serial so the REPLs can't race for the same bytes. Each
+// complete '\n'-terminated line is offered to every consumer; each ignores
+// lines that aren't addressed to it.
+static void serial_poll()
+{
+  static String line;
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (line.length()) {
+        ts_serial_exec_line(line);
+        wifi_serial_exec_line(line);
+        app_serial_exec(line);
+        ssh_serial_exec_line(line);
+        line = "";
+      }
+      continue;
+    }
+    line += c;
+    if (line.length() > 400) line = "";
+  }
+}
 
 static bool dirty = true;
 // Let apps force an immediate repaint (e.g. app-ssh when mosh/SSH output arrives)
@@ -125,7 +159,7 @@ void deck_loop()
     dirty = true;
   };
 
-  ts_serial_poll();          // USB-serial provisioning: "ts set authkey=..", "ts on/off/show"
+  serial_poll();              // USB-serial REPLs: "ts ...", "wifi ...", "app ..."
   c6_status_poll();          // refresh cached C6 WiFi/VPN status (self-gated to ~3s)
   sysmon_sample();           // CPU-load estimate (self-gated to ~500ms windows)
 
@@ -244,4 +278,62 @@ void deck_loop()
   }
 
   delay(5);
+}
+
+// --- USB-serial app control: "app list" | "app <name>" | "app key <hex>" ---
+// The deck's only input is the CardKB on I2C, so a headless/bench test cannot
+// drive the UI. These commands launch an app by name and inject key events so
+// the whole app flow (connect, error, session) can be exercised over USB.
+static int app_find_by_name(const char *name)
+{
+  auto &list = deck_app_list();
+  for (size_t i = 0; i < list.size(); i++) {
+    if (list[i] && list[i]->name && strcasecmp(list[i]->name, name) == 0)
+      return (int)i;
+  }
+  return -1;
+}
+
+static void app_serial_exec(const String &line)
+{
+  if (!line.startsWith("app")) return;
+  String rest = line.substring(3); rest.trim();
+
+  if (rest == "list") {
+    auto &list = deck_app_list();
+    Serial.printf("[app] %u registered\r\n", (unsigned)list.size());
+    for (size_t i = 0; i < list.size(); i++)
+      Serial.printf("[app] %u: %s (%s)\r\n", (unsigned)i,
+                    list[i]->name, list[i]->tagline);
+    return;
+  }
+  if (rest.startsWith("key ")) {
+    String h = rest.substring(4); h.trim();
+    long v = strtol(h.c_str(), nullptr, 16);
+    uint8_t k = (uint8_t)v;
+    Serial.printf("[app] key 0x%02X -> app %d\r\n", k, current_app);
+    if (current_app >= 0) deck_app_list()[current_app]->handle_key(k);
+    else                 launcher_key(k);
+    dirty = true;
+    return;
+  }
+  if (rest.startsWith("keydec ")) {
+    long v = strtol(rest.substring(7).c_str(), nullptr, 10);
+    uint8_t k = (uint8_t)v;
+    Serial.printf("[app] key %d -> app %d\r\n", (int)k, current_app);
+    if (current_app >= 0) deck_app_list()[current_app]->handle_key(k);
+    else                 launcher_key(k);
+    dirty = true;
+    return;
+  }
+  // "app <name>" — launch that app (as if selected in the launcher).
+  int idx = app_find_by_name(rest.c_str());
+  if (idx < 0) {
+    Serial.printf("[app] no such app: %s\r\n", rest.c_str());
+    return;
+  }
+  current_app = idx;
+  deck_app_list()[current_app]->enter();
+  Serial.printf("[app] launched %s\r\n", deck_app_list()[current_app]->name);
+  dirty = true;
 }

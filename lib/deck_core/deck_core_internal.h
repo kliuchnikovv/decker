@@ -148,7 +148,7 @@ void ts_cfg_load();
 void ts_cfg_save();
 void ts_ensure();                 // bring MicroLink up when WiFi + clock are ready
 void ts_teardown();
-void ts_serial_poll();            // "ts set authkey=.. | on | off | show"
+void ts_serial_exec_line(const String &line);  // "ts set authkey=.. | on | off | show"
 struct microlink_s *ts_handle();  // for app-ssh: reach the MicroLink instance
 uint32_t ts_resolve(const char *host);  // MagicDNS/name -> VPN IP (0 if unknown)
 bool ts_is_enabled();

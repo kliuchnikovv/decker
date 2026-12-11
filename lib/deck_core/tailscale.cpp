@@ -7,6 +7,7 @@
 // deck retains only the UI/configuration and PPP link.
 #include "deck_core_internal.h"
 #include <time.h>
+#include <errno.h>
 #include <esp_heap_caps.h>
 #include <lwip/sockets.h>
 #include <stdio.h>
@@ -195,8 +196,12 @@ static void ts_serial_exec(const String &line)
   String rest = line.substring(2); rest.trim();
 
   if (rest == "show") {
-    Serial.printf("[ts] enabled=%d up=%d authkey=%s name=%s (tailnet client runs on C6)\r\n",
-      ts_enabled, ts_up,
+    // The tunnel lives on the C6, so report the live state from the C6's cached
+    // status instead of the legacy S3-side ts_up flag (always false).
+    const c6_status_t *cs = c6_status_cached();
+    Serial.printf("[ts] enabled=%d up=%d state=%s authkey=%s name=%s (tailnet client runs on C6)\r\n",
+      ts_is_enabled(), (int)deck::vpn_is_up(),
+      cs->vpn_state[0] ? cs->vpn_state : "unknown",
       ts_authkey.length() ? "(set)" : "(empty)",
       ts_devname.length() ? ts_devname.c_str() : "(auto)");
     Serial.printf("[ts] heap free=%u internal=%u largest_internal=%u\r\n",
@@ -207,6 +212,60 @@ static void ts_serial_exec(const String &line)
   }
   if (rest == "on")    { ts_set_enabled(true);  Serial.println("[ts] enabled");  return; }
   if (rest == "off")   { ts_set_enabled(false); Serial.println("[ts] disabled"); return; }
+  // Diagnostic: resolve a tailnet name through the C6's peer table. This is
+  // the exact path app-ssh uses, so a failure here reproduces "resolve:" there.
+  if (rest.startsWith("resolve")) {
+    String host = rest.substring(8); host.trim();
+    if (!host.length()) { Serial.println("[ts] usage: ts resolve <host>"); return; }
+    Serial.printf("[ts] link_up=%d vpn_up=%d\r\n",
+                  (int)net_link_up(), (int)deck::vpn_is_up());
+    uint32_t ip = 0;
+    bool ok = deck::vpn_resolve_tailnet(host.c_str(), &ip);
+    if (ok) {
+      char ipbuf[16];
+      snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u",
+               (unsigned)(ip >> 24) & 0xff, (unsigned)(ip >> 16) & 0xff,
+               (unsigned)(ip >> 8) & 0xff, (unsigned)ip & 0xff);
+      Serial.printf("[ts] resolve %s -> %s\r\n", host.c_str(), ipbuf);
+    } else {
+      Serial.printf("[ts] resolve %s -> FAIL\r\n", host.c_str());
+    }
+    return;
+  }
+  if (rest.startsWith("proxy")) {
+    // Diagnostic: open the tailnet TCP tunnel to <host>:<port> through the C6
+    // and report whether the proxy handshake completed. Prints the first bytes
+    // the peer sent, so an SSH banner proves the whole path works.
+    String args = rest.substring(5); args.trim();
+    int sp = args.indexOf(' ');
+    String host = (sp < 0) ? args : args.substring(0, sp);
+    String portStr = (sp < 0) ? "" : args.substring(sp + 1);
+    portStr.trim();
+    uint16_t port = portStr.length() ? (uint16_t)portStr.toInt() : 22;
+    host.trim();
+    if (!host.length()) { Serial.println("[ts] usage: ts proxy <host> [port]"); return; }
+    uint32_t ip = 0;
+    if (!deck::vpn_resolve_tailnet(host.c_str(), &ip)) {
+      Serial.printf("[ts] proxy: resolve %s FAILED\r\n", host.c_str());
+      return;
+    }
+    uint32_t t0 = millis();
+    int fd = deck::vpn_tcp_connect(ip, port, 15000);
+    Serial.printf("[ts] proxy: connect %s:%u fd=%d (%lums)\r\n",
+                  host.c_str(), (unsigned)port, fd, (unsigned long)(millis() - t0));
+    if (fd < 0) return;
+    // Read a little: an SSH server greets with "SSH-2.0-...".
+    uint8_t buf[64];
+    int n = recv(fd, buf, sizeof(buf) - 1, 0);
+    if (n > 0) {
+      buf[n] = 0;
+      Serial.printf("[ts] proxy: peer said: %s\r\n", (const char *)buf);
+    } else {
+      Serial.printf("[ts] proxy: no banner (n=%d errno=%d)\r\n", n, errno);
+    }
+    close(fd);
+    return;
+  }
   if (rest == "clear") { ts_authkey = ""; ts_devname = ""; ts_enabled = false; ts_cfg_save();
                          Serial.println("[ts] cleared"); return; }
   if (rest.startsWith("set")) {
@@ -231,14 +290,8 @@ static void ts_serial_exec(const String &line)
   Serial.println("[ts] cmds: set authkey= name= | on | off | show | clear");
 }
 
-void ts_serial_poll()
-{
-  static String line;
-  while (Serial.available()) {
-    char c = (char)Serial.read();
-    if (c == '\r') continue;
-    if (c == '\n') { if (line.length()) { ts_serial_exec(line); wifi_serial_exec(line); line = ""; } continue; }
-    line += c;
-    if (line.length() > 400) line = "";
-  }
-}
+// The USB-serial line reader lives in core_main.cpp (serial_poll): it owns the
+// single Serial reader and dispatches each complete line to every consumer, so
+// two REPLs can't race for the same bytes. `ts_serial_exec` is exported for it.
+void ts_serial_exec_line(const String &line) { ts_serial_exec(line); }
+
