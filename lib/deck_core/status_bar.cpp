@@ -4,6 +4,7 @@
 // (Relocated from src/main.cpp ~2357-2415.)
 #include "deck_core_internal.h"
 #include <time.h>
+#include <string.h>
 
 using namespace deck;   // u8g2, SCREEN_W, STATUS_H, ... (avoids per-line qualification)
 
@@ -90,9 +91,16 @@ void draw_status_bar()
     if (ble_connected()) u8g2->drawFrame(lx - 1, 1, slot + 2, STATUS_H - 2);
     lx += slot + 4;
   }
-  // Tailscale (VPN) shield, when the tunnel is up (filled = active).
-  if (ts_up) {
-    draw_vpn_shield(lx, 2, true);
+  // Tailscale (VPN) shield. The tunnel runs on the C6, so the state comes from
+  // the C6's cached status (vpn.state), not the legacy S3-side ts_up flag (which
+  // is never set any more — the client lives on the C6).
+  //   filled   = tunnel up (vpn.state == "connected")
+  //   outline  = VPN present but not connected (idle/connecting/error/...)
+  // The shield is drawn whenever the VPN is enabled at all, so the user can
+  // see that Tailscale is on but still coming up.
+  if (st->vpn_enabled || st->vpn_state[0]) {
+    const bool up = strcmp(st->vpn_state, "connected") == 0;
+    draw_vpn_shield(lx, 2, up);
     lx += 12 + 6;
   }
 
