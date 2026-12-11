@@ -4,6 +4,7 @@
 #include "c6_vpn.h"
 #include "microlink.h"
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -38,10 +39,25 @@ void c6_control_mosh_udp_rx(microlink_udp_socket_t *sock, uint32_t src_ip,
     (void)sock; (void)user_data;
     if (!s_mosh_lock || !data || len == 0) return;
     xSemaphoreTake(s_mosh_lock, portMAX_DELAY);
-    if (s_mosh_fd >= 0 && s_mosh_peer_valid &&
-        src_ip == s_mosh_target_ip && src_port == s_mosh_target_port) {
-        sendto(s_mosh_fd, data, len, 0,
-               (struct sockaddr *)&s_mosh_peer, sizeof(s_mosh_peer));
+    bool match = (s_mosh_fd >= 0 && s_mosh_peer_valid &&
+                  src_ip == s_mosh_target_ip && src_port == s_mosh_target_port);
+    if (match) {
+        int sent = sendto(s_mosh_fd, data, len, 0,
+                          (struct sockaddr *)&s_mosh_peer, sizeof(s_mosh_peer));
+        if (sent < 0) {
+            ESP_LOGW(TAG, "mosh udp tx back failed: %u bytes to deck (errno %d)",
+                     (unsigned)len, errno);
+        }
+    } else {
+        ESP_LOGW(TAG, "mosh udp rx DROPPED: %u bytes from %u.%u.%u.%u:%u (expect %u.%u.%u.%u:%u)",
+                 (unsigned)len,
+                 (unsigned)(src_ip >> 24) & 0xff, (unsigned)(src_ip >> 16) & 0xff,
+                 (unsigned)(src_ip >> 8) & 0xff, (unsigned)src_ip & 0xff,
+                 (unsigned)src_port,
+                 (unsigned)(s_mosh_target_ip >> 24) & 0xff,
+                 (unsigned)(s_mosh_target_ip >> 16) & 0xff,
+                 (unsigned)(s_mosh_target_ip >> 8) & 0xff,
+                 (unsigned)s_mosh_target_ip & 0xff, (unsigned)s_mosh_target_port);
     }
     xSemaphoreGive(s_mosh_lock);
 }
@@ -89,7 +105,13 @@ static void mosh_udp_task(void *arg)
         s_mosh_target_ip = target;
         s_mosh_target_port = port;
         xSemaphoreGive(s_mosh_lock);
-        c6_vpn_udp_send(target, port, packet + 6, payload_len);
+        esp_err_t ue = c6_vpn_udp_send(target, port, packet + 6, payload_len);
+        if (ue != ESP_OK) {
+            ESP_LOGW(TAG, "mosh udp fwd to %u.%u.%u.%u:%u failed: %s",
+                     (unsigned)(target >> 24) & 0xff, (unsigned)(target >> 16) & 0xff,
+                     (unsigned)(target >> 8) & 0xff, (unsigned)target & 0xff,
+                     (unsigned)port, esp_err_to_name(ue));
+        }
     }
 }
 
@@ -350,6 +372,23 @@ static void cmd_resolve(int fd, cJSON *req)
         return;
     }
     uint32_t ip = microlink_resolve(ml, host->valuestring);
+    if (!ip) {
+        /* The peer table stores MagicDNS FQDNs ("pi5.tail4dbf63.ts.net"), but
+         * users habitually store the mDNS name ("pi5.local") in the deck's SSH
+         * form — the deck has no native WiFi stack (Task 4 moved the radio to
+         * the C6), so mDNS is unresolvable there and the whole connection
+         * fails. Retry with the ".local" suffix stripped: "pi5.local" ->
+         * "pi5", which microlink_resolve's prefix match accepts. */
+        char base[256];
+        size_t hl = strlen(host->valuestring);
+        if (hl > 6 && strcasecmp(host->valuestring + hl - 6, ".local") == 0) {
+            memcpy(base, host->valuestring, hl - 6);
+            base[hl - 6] = '\0';
+            ip = microlink_resolve(ml, base);
+            if (ip) ESP_LOGI(TAG, "resolve: %s -> %s (via .local fallback)",
+                             host->valuestring, base);
+        }
+    }
     if (!ip) { send_err(fd, "tailnet name not found"); return; }
     cJSON *r = cJSON_CreateObject();
     cJSON_AddBoolToObject(r, "ok", true);
@@ -534,6 +573,18 @@ static void listener_task(void *arg)
 void c6_control_start(esp_netif_t *eppp_netif)
 {
     s_eppp_netif = eppp_netif;
+    // Register the mosh UDP RX callback with the MicroLink UDP socket. Without
+    // this the tailnet mosh-server's replies arrive in the UDP PCB but are
+    // never handed to c6_control_mosh_udp_rx, so they never reach the deck:
+    // the SSH bootstrap succeeds and the mosh session then stalls with
+    // frames=0 connected=0.
+    esp_err_t e = c6_vpn_udp_set_rx_callback(c6_control_mosh_udp_rx, NULL);
+    if (e != ESP_OK) {
+        // The tunnel may not be up yet; c6_vpn_udp_set_rx_callback stores the
+        // callback and applies it when the socket is created, so a transient
+        // failure here is retried by vpn_udp_get_locked() on the first send.
+        ESP_LOGW(TAG, "mosh udp rx callback not attached yet: %s", esp_err_to_name(e));
+    }
     xTaskCreate(listener_task, "c6_ctrl", 6144, NULL, 5, NULL);
     xTaskCreate(mosh_udp_task, "c6_mosh_udp", 4096, NULL, 5, NULL);
 }
