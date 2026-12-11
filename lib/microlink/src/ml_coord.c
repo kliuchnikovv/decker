@@ -1396,10 +1396,101 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
 static size_t ml_frame_buffer_size(void)
 {
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (largest < (16 * 1024)) return 16 * 1024;   /* floor: try anyway */
-    size_t cap = largest - (4 * 1024);              /* leave headroom for the rest */
-    if (cap > (64 * 1024)) cap = 64 * 1024;         /* ceiling */
+    /* Ask for what the heap can serve, with a small floor. The control plane
+     * sends the MapResponse in modest chunks, so an 8 KB frame buffer is
+     * plenty; the previous 16 KB floor made the allocation fail outright on a
+     * fragmented C6 heap ("largest block < 16 KB"). */
+    size_t floor_kb = 8;
+    if (largest < (floor_kb * 1024)) return floor_kb * 1024;   /* try anyway */
+    size_t cap = largest - (2 * 1024);                         /* headroom */
+    if (cap > (64 * 1024)) cap = 64 * 1024;                    /* ceiling */
     return cap;
+}
+
+/* Remove the "DERPMap" member from a JSON object in place.
+ *
+ * The DERPMap is by far the largest part of a MapResponse (~20 KB of a 22 KB
+ * body): it lists every DERP region and every node in it. cJSON materialises
+ * the whole document as a tree of heap-allocated nodes, so on the PSRAM-less
+ * C6 parsing the DERPMap exhausts the internal heap and cJSON_Parse() fails
+ * partway — the tunnel then never leaves "reconnecting".
+ *
+ * The C6 only needs the peers and its own node from the MapResponse; the DERP
+ * map it uses comes from its own DERPMap query (ml_derp.c). So drop the member
+ * before parsing.
+ *
+ * The member is blanked out rather than spliced out, so the byte offsets (and
+ * therefore the "skip the 4-byte length prefix" logic) stay valid.
+ */
+static size_t ml_strip_derp_map(char *json, size_t len)
+{
+    static const char key[] = "\"DERPMap\"";
+    const size_t keylen = sizeof(key) - 1;
+
+    size_t kpos = 0;
+    bool found = false;
+    for (size_t i = 0; i + keylen <= len; i++) {
+        if (memcmp(json + i, key, keylen) == 0) { kpos = i; found = true; break; }
+    }
+    if (!found) return len;
+
+    /* The value starts at the first '{' or '[' after the key's colon. */
+    size_t vpos = kpos + keylen;
+    while (vpos < len && json[vpos] != ':') vpos++;
+    if (vpos >= len) return len;
+    vpos++;
+    while (vpos < len && (json[vpos] == ' ' || json[vpos] == '\t')) vpos++;
+    if (vpos >= len || (json[vpos] != '{' && json[vpos] != '[')) return len;
+
+    /* Brace/bracket matching (strings may contain braces — skip them). */
+    const char open = json[vpos];
+    const char close = (open == '{') ? '}' : ']';
+    int depth = 0;
+    bool in_str = false;
+    bool esc = false;
+    size_t end = vpos;
+    for (; end < len; end++) {
+        char c = json[end];
+        if (in_str) {
+            if (esc) { esc = false; continue; }
+            if (c == '\\') { esc = true; continue; }
+            if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') { in_str = true; continue; }
+        if (c == open) depth++;
+        else if (c == close) {
+            depth--;
+            if (depth == 0) { end++; break; }
+        }
+    }
+    if (end > len) end = len;
+
+    /* Blank out the whole member (key + value), keeping the JSON valid.
+     *
+     * Everything in the range is replaced with spaces — including the commas
+     * inside the value, which would otherwise be left behind and produce a
+     * run of ",," that cJSON rejects.
+     *
+     * The member is separated from its neighbours by a comma. That comma must
+     * go too, otherwise the object ends up with ",," and cJSON rejects it.
+     * Blank the comma that follows the member; if there is none (the member
+     * is last), blank the comma that precedes it. */
+    size_t end_m = end;
+    while (end_m < len && (json[end_m] == ' ' || json[end_m] == '\t')) end_m++;
+    bool comma_after = (end_m < len && json[end_m] == ',');
+    if (!comma_after) {
+        /* No trailing comma: the member must be preceded by one. */
+        for (size_t i = kpos; i > 0; i--) {
+            if (json[i - 1] == ' ' || json[i - 1] == '\t') continue;
+            if (json[i - 1] == ',') { json[i - 1] = ' '; break; }
+            break;
+        }
+    }
+    for (size_t i = kpos; i < end; i++) json[i] = ' ';
+    if (comma_after) json[end_m] = ' ';
+    ESP_LOGI(TAG, "Stripped DERPMap: %u bytes blanked", (unsigned)(end - kpos));
+    return len;
 }
 
 static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
@@ -1498,29 +1589,38 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
      * internal heap, where a fixed 512 KB request does not fit. The failure was
      * SILENT (plain "return -1"), so the tunnel just sat in "reconnecting".
      *
-     * Ask for the full size when the platform can serve it (PSRAM targets, the
-     * ESP32-S3 deck) and scale down to what the heap can actually provide on
-     * small targets. A 300+ peer tailnet needs 240 KB+, but such a tailnet
-     * does not fit on a C6 anyway — the goal is that the normal tailnet works.
+     * The buffer holds BOTH the H2 stream and, after the frames are parsed, the
+     * extracted JSON body: the body is compacted into the second half of the
+     * same allocation. That avoids a second large allocation, which the
+     * fragmented C6 heap could not serve ("Cannot allocate 32KB MapResponse
+     * JSON buffer" even for a 22 KB response).
+     *
+     * Ask for twice what the platform configures when the heap can serve it,
+     * and scale down to what it can actually provide on small targets.
      */
     size_t h2_need = ML_H2_BUFFER_SIZE;
     {
         size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        if (largest < h2_need) {
+        if (largest < (h2_need * 2)) {
             /* Leave headroom for the frame buffer and the rest of the stack. */
-            size_t cap = (largest > (48 * 1024)) ? (largest - (16 * 1024)) : (32 * 1024);
-            if (cap < (32 * 1024)) cap = 32 * 1024;
+            size_t cap = (largest > (48 * 1024)) ? ((largest - (16 * 1024)) / 2) : (24 * 1024);
+            if (cap < (24 * 1024)) cap = 24 * 1024;
             if (cap < h2_need) {
                 ESP_LOGW(TAG, "H2 buffer scaled down to %uKB (largest internal block %uKB)",
                          (unsigned)(cap / 1024), (unsigned)(largest / 1024));
                 h2_need = cap;
+            } else {
+                h2_need = cap;
             }
+        } else {
+            h2_need = ML_H2_BUFFER_SIZE;
         }
     }
-    uint8_t *h2_recv = ml_psram_malloc(h2_need);
+    size_t h2_alloc = h2_need * 2;
+    uint8_t *h2_recv = ml_psram_malloc(h2_alloc);
     if (!h2_recv) {
         ESP_LOGE(TAG, "Cannot allocate %uKB H2 buffer: internal free=%u largest=%u",
-                 (unsigned)(h2_need / 1024),
+                 (unsigned)(h2_alloc / 1024),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         return -1;
@@ -1549,12 +1649,20 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
      * then never leaves "reconnecting". Start at a size the heap can serve and
      * grow only if a frame does not fit. */
     size_t frame_cap = ml_frame_buffer_size();
-    uint8_t *frame_buf = ml_psram_malloc(frame_cap);
+    uint8_t *frame_buf = NULL;
+    /* Retry a few times: the heap can coalesce between attempts (the H2
+     * buffer was just allocated, so the largest free block grows over time). */
+    for (int attempt = 0; attempt < 5 && !frame_buf; attempt++) {
+        if (attempt) vTaskDelay(pdMS_TO_TICKS(50));
+        frame_cap = ml_frame_buffer_size();
+        frame_buf = ml_psram_malloc(frame_cap);
+    }
     if (!frame_buf) {
         ESP_LOGE(TAG, "Cannot allocate %uKB MapResponse frame buffer: internal free=%u largest=%u",
                  (unsigned)(frame_cap / 1024),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        free(h2_recv);
         return -1;
     }
 
@@ -1641,40 +1749,22 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
              (int)(h2_total / 1024),
              (unsigned long)(ml_get_time_ms() - recv_start_ms));
 
-    /* The C6 has no PSRAM. Free the frame buffer and keep only h2_recv
-     * allocated while receiving the response; allocating resp_buf while the
-     * frame buffer is still held used to leave too little contiguous heap for
-     * the next 64KB Noise frame buffer. */
+    /* The C6 has no PSRAM. Free the frame buffer now; h2_recv stays allocated
+     * and doubles as the JSON buffer (the DATA payloads are compacted in place
+     * below, so no second large allocation is needed). */
     free(frame_buf);
     frame_buf = NULL;
-    /* resp_buf must hold the JSON body of the response. Scale it to the heap
-     * as well: on the C6 the internal heap is small and fragmented, and a
-     * fixed 64 KB request does not fit. */
-    size_t json_need = ML_JSON_BUFFER_SIZE;
-    {
-        size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        if (largest < json_need) {
-            size_t cap = (largest > (48 * 1024)) ? (largest - (8 * 1024)) : (32 * 1024);
-            if (cap < (32 * 1024)) cap = 32 * 1024;
-            if (cap < json_need) {
-                ESP_LOGW(TAG, "JSON buffer scaled down to %uKB (largest internal block %uKB)",
-                         (unsigned)(cap / 1024), (unsigned)(largest / 1024));
-                json_need = cap;
-            }
-        }
-    }
-    resp_buf = ml_psram_malloc(json_need);
-    if (!resp_buf) {
-        ESP_LOGE(TAG, "Cannot allocate %uKB MapResponse JSON buffer: internal free=%u largest=%u",
-                 (unsigned)(json_need / 1024),
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-        free(h2_recv);
-        return -1;
-    }
 
-    /* Now parse complete H2 frames from accumulated buffer */
+    /* Now parse complete H2 frames from accumulated buffer.
+     *
+     * The DATA payloads are copied into the SECOND HALF of the same allocation
+     * (the JSON body never overlaps the H2 stream). On the PSRAM-less C6 there
+     * is not enough contiguous internal heap for the H2 accumulator AND a
+     * separate JSON buffer — the second allocation failed ("Cannot allocate
+     * 32KB MapResponse JSON buffer") even though the response was only 22 KB. */
+    uint8_t *json_area = h2_recv + h2_need;
     int fpos = 0;
+    size_t json_pos = 0;
     while (fpos + 9 <= (int)h2_total) {
         uint32_t f_len = (h2_recv[fpos] << 16) | (h2_recv[fpos + 1] << 8) | h2_recv[fpos + 2];
         uint8_t f_type = h2_recv[fpos + 3];
@@ -1694,15 +1784,22 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
         }
 
         if (f_type == 0x00 && f_len > 0) {  /* DATA frame */
-            if (json_total + f_len < json_need) {
-                memcpy(resp_buf + json_total, h2_recv + fpos, f_len);
-                json_total += f_len;
+            if (json_pos + f_len <= h2_need) {
+                memcpy(json_area + json_pos, h2_recv + fpos, f_len);
+                json_pos += f_len;
+            } else {
+                ESP_LOGW(TAG, "JSON body exceeds the buffer (%u > %u bytes) — truncating",
+                         (unsigned)(json_pos + f_len), (unsigned)h2_need);
+                break;
             }
         }
 
         fpos += f_len;
     }
-    free(h2_recv);
+    json_total = json_pos;
+    /* resp_buf points at the extracted JSON; h2_recv owns the memory and must
+     * stay allocated until the JSON has been parsed. */
+    resp_buf = json_area;
 
     /* Send connection-level WINDOW_UPDATE to replenish HTTP/2 flow control.
      * Stream 3 is already closed (END_STREAM received), so only update stream 0.
@@ -1716,7 +1813,7 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
 
     if (json_total == 0) {
         ESP_LOGW(TAG, "Empty MapResponse");
-        free(resp_buf);
+        free(h2_recv);
         return -1;
     }
 
@@ -1757,13 +1854,19 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
     char saved = parse_start[parse_len];
     parse_start[parse_len] = '\0';
 
+    /* Drop the DERPMap before parsing: it is ~90% of the body and cJSON
+     * materialises it as a heap-allocated tree, which the PSRAM-less C6 cannot
+     * afford — cJSON_Parse() then fails partway and the tunnel never leaves
+     * "reconnecting". The C6 uses its own DERPMap query instead. */
+    ml_strip_derp_map(parse_start, parse_len);
+
     cJSON *map_json = cJSON_Parse(parse_start);
     parse_start[parse_len] = saved;
 
     if (!map_json) {
         const char *err = cJSON_GetErrorPtr();
         ESP_LOGE(TAG, "MapResponse JSON parse failed near: %.50s", err ? err : "unknown");
-        free(resp_buf);
+        free(h2_recv);
         return -1;
     }
 
@@ -1960,7 +2063,8 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
     }
 
     cJSON_Delete(map_json);
-    free(resp_buf);
+    /* resp_buf points inside h2_recv (the JSON area), so free the owner. */
+    free(h2_recv);
 
     int64_t t_map_done = esp_timer_get_time();
     ESP_LOGI(TAG, "[TIMING] MapResponse recv+parse: %lld ms (total map: %lld ms, %dKB)",
