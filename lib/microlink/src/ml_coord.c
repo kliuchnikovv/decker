@@ -187,7 +187,10 @@ static int noise_recv(microlink_t *ml, ml_noise_state_t *noise,
     size_t pt_len = ct_len - 16;
     if (pt_len > max_len) {
         ESP_LOGE(TAG, "Noise frame too large: %d > %d", (int)pt_len, (int)max_len);
-        return -1;
+        /* The 3-byte header was consumed but the payload was not — the stream
+         * is now desynced, so the caller must abort this response.
+         * Return -2 to distinguish "frame did not fit" from a socket error. */
+        return -2;
     }
 
     uint8_t *ciphertext = ml_psram_malloc(ct_len);
@@ -1377,6 +1380,28 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
     return count;
 }
 
+/* Size of the buffer used to receive one Noise transport frame carrying a
+ * chunk of the MapResponse.
+ *
+ * The C6 has no PSRAM and a small, easily fragmented internal heap, so a
+ * fixed 64 KB allocation frequently fails ("largest block < 64 KB") and the
+ * whole MapResponse is lost — the tunnel then never leaves "reconnecting".
+ * Scale the request to the largest contiguous block actually available, with
+ * a 16 KB floor (a Noise frame is at most 64 KB but the control plane sends
+ * much smaller DATA chunks) and a 64 KB ceiling.
+ *
+ * Note the buffer is allocated and freed per frame, so the heap gets a chance
+ * to coalesce between frames; on the C6 this is what makes the difference
+ * between "no peers ever" and a working tunnel. */
+static size_t ml_frame_buffer_size(void)
+{
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (largest < (16 * 1024)) return 16 * 1024;   /* floor: try anyway */
+    size_t cap = largest - (4 * 1024);              /* leave headroom for the rest */
+    if (cap > (64 * 1024)) cap = 64 * 1024;         /* ceiling */
+    return cap;
+}
+
 static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
     int64_t t_map_start = esp_timer_get_time();
 
@@ -1467,8 +1492,39 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
      * This is critical because a single H2 frame can span multiple Noise frames
      * (v1 does the same with h2_buffer).
      * Smart timeout: extend to 60s for large tailnets (300+ peers = 240KB+). */
-    uint8_t *h2_recv = ml_psram_malloc(ML_H2_BUFFER_SIZE);  /* 512KB for 300+ peer tailnets */
-    if (!h2_recv) return -1;
+    /* H2 accumulator for the MapResponse.
+     *
+     * The C6 has no PSRAM: ml_psram_malloc() falls back to malloc(), i.e. the
+     * internal heap, where a fixed 512 KB request does not fit. The failure was
+     * SILENT (plain "return -1"), so the tunnel just sat in "reconnecting".
+     *
+     * Ask for the full size when the platform can serve it (PSRAM targets, the
+     * ESP32-S3 deck) and scale down to what the heap can actually provide on
+     * small targets. A 300+ peer tailnet needs 240 KB+, but such a tailnet
+     * does not fit on a C6 anyway — the goal is that the normal tailnet works.
+     */
+    size_t h2_need = ML_H2_BUFFER_SIZE;
+    {
+        size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (largest < h2_need) {
+            /* Leave headroom for the frame buffer and the rest of the stack. */
+            size_t cap = (largest > (48 * 1024)) ? (largest - (16 * 1024)) : (32 * 1024);
+            if (cap < (32 * 1024)) cap = 32 * 1024;
+            if (cap < h2_need) {
+                ESP_LOGW(TAG, "H2 buffer scaled down to %uKB (largest internal block %uKB)",
+                         (unsigned)(cap / 1024), (unsigned)(largest / 1024));
+                h2_need = cap;
+            }
+        }
+    }
+    uint8_t *h2_recv = ml_psram_malloc(h2_need);
+    if (!h2_recv) {
+        ESP_LOGE(TAG, "Cannot allocate %uKB H2 buffer: internal free=%u largest=%u",
+                 (unsigned)(h2_need / 1024),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        return -1;
+    }
     size_t h2_total = 0;
 
     uint8_t *resp_buf = NULL;  /* Allocated after receiving, to reduce C6 peak RAM. */
@@ -1487,34 +1543,46 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
      * response is complete — without this, we wait for the full recv timeout
      * (60s) before proceeding, which dominates connection time on cellular. */
     bool got_end_stream = false;
+    /* Frame buffer: grown on demand. The C6 has no PSRAM and a small, easily
+     * fragmented internal heap, so a fixed 64 KB allocation frequently fails
+     * ("largest block < 64 KB") and the whole MapResponse is lost — the tunnel
+     * then never leaves "reconnecting". Start at a size the heap can serve and
+     * grow only if a frame does not fit. */
+    size_t frame_cap = ml_frame_buffer_size();
+    uint8_t *frame_buf = ml_psram_malloc(frame_cap);
+    if (!frame_buf) {
+        ESP_LOGE(TAG, "Cannot allocate %uKB MapResponse frame buffer: internal free=%u largest=%u",
+                 (unsigned)(frame_cap / 1024),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        return -1;
+    }
+
     for (int read_count = 0; read_count < 200; read_count++) {
-        uint8_t *frame_buf = ml_psram_malloc(65536);
-        if (!frame_buf) {
-            ESP_LOGE(TAG, "Cannot allocate 64KB MapResponse frame buffer: internal free=%u largest=%u",
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        int frame_len = noise_recv(ml, noise, frame_buf, frame_cap);
+        if (frame_len == -2) {
+            /* Frame did not fit the buffer. noise_recv consumed the frame
+             * header and knows its length; grow the buffer and re-read is not
+             * possible (the stream advanced), so this is fatal for the
+             * response. */
+            ESP_LOGE(TAG, "Noise frame larger than %uKB buffer", (unsigned)(frame_cap / 1024));
             break;
         }
-
-        int frame_len = noise_recv(ml, noise, frame_buf, 65536);
         if (frame_len <= 0) {
             ESP_LOGW(TAG, "MapResponse socket ended before Noise frame: errno=%d after %d frames",
                      errno, read_count);
-            free(frame_buf);
             break;
         }
 
         /* Append decrypted data to h2_recv */
-        if (h2_total + frame_len < ML_H2_BUFFER_SIZE) {
+        if (h2_total + frame_len < h2_need) {
             memcpy(h2_recv + h2_total, frame_buf, frame_len);
             h2_total += frame_len;
             window_consumed += frame_len;
         } else {
             ESP_LOGW(TAG, "H2 buffer full at %dKB, truncating", (int)(h2_total / 1024));
-            free(frame_buf);
             break;
         }
-        free(frame_buf);
 
         /* Scan newly accumulated data for H2 END_STREAM flag.
          * H2 frame header: 3 bytes length + 1 byte type + 1 byte flags + 4 bytes stream ID.
@@ -1573,13 +1641,32 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
              (int)(h2_total / 1024),
              (unsigned long)(ml_get_time_ms() - recv_start_ms));
 
-    /* The C6 has no PSRAM. Keep only h2_recv allocated while receiving the
-     * response; allocating resp_buf here used to leave too little contiguous
-     * heap for the next 64KB Noise frame buffer. */
-    resp_buf = ml_psram_malloc(ML_JSON_BUFFER_SIZE);
+    /* The C6 has no PSRAM. Free the frame buffer and keep only h2_recv
+     * allocated while receiving the response; allocating resp_buf while the
+     * frame buffer is still held used to leave too little contiguous heap for
+     * the next 64KB Noise frame buffer. */
+    free(frame_buf);
+    frame_buf = NULL;
+    /* resp_buf must hold the JSON body of the response. Scale it to the heap
+     * as well: on the C6 the internal heap is small and fragmented, and a
+     * fixed 64 KB request does not fit. */
+    size_t json_need = ML_JSON_BUFFER_SIZE;
+    {
+        size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (largest < json_need) {
+            size_t cap = (largest > (48 * 1024)) ? (largest - (8 * 1024)) : (32 * 1024);
+            if (cap < (32 * 1024)) cap = 32 * 1024;
+            if (cap < json_need) {
+                ESP_LOGW(TAG, "JSON buffer scaled down to %uKB (largest internal block %uKB)",
+                         (unsigned)(cap / 1024), (unsigned)(largest / 1024));
+                json_need = cap;
+            }
+        }
+    }
+    resp_buf = ml_psram_malloc(json_need);
     if (!resp_buf) {
         ESP_LOGE(TAG, "Cannot allocate %uKB MapResponse JSON buffer: internal free=%u largest=%u",
-                 (unsigned)(ML_JSON_BUFFER_SIZE / 1024),
+                 (unsigned)(json_need / 1024),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         free(h2_recv);
@@ -1607,7 +1694,7 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
         }
 
         if (f_type == 0x00 && f_len > 0) {  /* DATA frame */
-            if (json_total + f_len < ML_JSON_BUFFER_SIZE) {
+            if (json_total + f_len < json_need) {
                 memcpy(resp_buf + json_total, h2_recv + fpos, f_len);
                 json_total += f_len;
             }

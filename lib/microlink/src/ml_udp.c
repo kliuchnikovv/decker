@@ -106,6 +106,15 @@ static void udp_recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     pbuf_copy_partial(p, pkt->data, pkt->len, 0);
     pkt->valid = true;
 
+    static uint32_t rx_log_count = 0;
+    if (++rx_log_count <= 3) {
+        ESP_LOGI(TAG, "udp rx #%u: %u bytes from %u.%u.%u.%u:%u (local port %u)",
+                 (unsigned)rx_log_count, (unsigned)pkt->len,
+                 (unsigned)(pkt->src_ip >> 24) & 0xff, (unsigned)(pkt->src_ip >> 16) & 0xff,
+                 (unsigned)(pkt->src_ip >> 8) & 0xff, (unsigned)pkt->src_ip & 0xff,
+                 (unsigned)port, (unsigned)sock->local_port);
+    }
+
     __sync_synchronize();
     sock->rx_head = next;
 
@@ -207,7 +216,7 @@ microlink_udp_socket_t *microlink_udp_create(microlink_t *ml, uint16_t local_por
 
     char ip_buf[16];
     microlink_ip_to_str(ml->vpn_ip, ip_buf);
-    ESP_LOGI(TAG, "UDP socket: %s:%u", ip_buf, sock->local_port);
+    ESP_LOGI(TAG, "UDP socket: %s:%u (bound)", ip_buf, sock->local_port);
 
     /* Trigger CallMeMaybe to all peers for WG handshake establishment */
     for (int i = 0; i < ml->peer_count; i++) {
@@ -261,6 +270,9 @@ esp_err_t microlink_udp_send(microlink_udp_socket_t *sock, uint32_t dest_ip,
     pbuf_free(p);
 
     if (err != ERR_OK) {
+        ESP_LOGE(TAG, "udp_sendto to %s:%u failed: err=%d (local port %u)",
+                 ipaddr_ntoa(&dest), (unsigned)dest_port, (int)err,
+                 (unsigned)sock->local_port);
         if (sock->ml) {
             /* Rate-limit handshake retrigger: max once per 10 seconds per socket.
              * Without this, high-frequency heartbeats each trigger a full WG handshake

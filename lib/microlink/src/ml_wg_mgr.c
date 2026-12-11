@@ -373,6 +373,108 @@ static int find_peer_by_disco_key(microlink_t *ml, const uint8_t *disco_key) {
     return -1;
 }
 
+/* Register a peer with the wireguard-lwip interface and record the resulting
+ * peer index in p->wg_peer_index.
+ *
+ * Separated out of add_peer() because the NVS-cached peers must also be
+ * registered: ml_peer_nvs_load_all() fills ml->peers[] with wg_peer_index=-1
+ * and never touches wireguard-lwip. Without this, a peer that is only in the
+ * cache has no WG peer at all and can never be reached (see the wg_mgr task's
+ * post-init registration loop). */
+static void wg_register_peer(microlink_t *ml, ml_peer_t *p) {
+    if (!ml->wg_netif || !p) {
+        p->wg_peer_index = -1;
+        return;
+    }
+    struct netif *netif = (struct netif *)ml->wg_netif;
+
+    /* Already registered: don't re-add. wireguardif_add_peer() would replace
+     * the WG peer and wipe its session + handshake state. We only refresh the
+     * endpoint, which is safe on a live peer. */
+    if (p->wg_peer_index >= 0) {
+        struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+        if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS) {
+            if (p->endpoint_count > 0 && p->endpoints[0].ip != 0) {
+                ip_addr_t ep_ip;
+                IP_SET_TYPE_VAL(ep_ip, IPADDR_TYPE_V4);
+                ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(p->endpoints[0].ip));
+                wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
+                                             &ep_ip, p->endpoints[0].port);
+            }
+        }
+        return;
+    }
+
+    /* Convert peer public key to base64 */
+    char peer_b64[64];
+    key_to_base64(p->public_key, peer_b64, sizeof(peer_b64));
+
+    struct wireguardif_peer wg_peer;
+    wireguardif_peer_init(&wg_peer);
+
+    wg_peer.public_key = peer_b64;
+    wg_peer.preshared_key = NULL;
+
+    /* Allowed IP: PEER's VPN IP
+     * wireguard-lwip uses allowed_ip for TWO purposes:
+     * 1. Outbound routing: peer_lookup_by_allowed_ip() matches DESTINATION
+     *    IP to find which peer to route to (wireguardif.c:338)
+     * 2. Inbound validation: checks decrypted packet SOURCE IP matches
+     *    peer's allowed_source_ips (wireguardif.c:507)
+     * Must be set to the PEER's VPN IP for both to work correctly. */
+    uint8_t ip_a = (p->vpn_ip >> 24) & 0xFF;
+    uint8_t ip_b = (p->vpn_ip >> 16) & 0xFF;
+    uint8_t ip_c = (p->vpn_ip >> 8) & 0xFF;
+    uint8_t ip_d = p->vpn_ip & 0xFF;
+    IP4_ADDR(&wg_peer.allowed_ip.u_addr.ip4, ip_a, ip_b, ip_c, ip_d);
+    IP4_ADDR(&wg_peer.allowed_mask.u_addr.ip4, 255, 255, 255, 255);
+
+    /* Set endpoint if available, otherwise leave blank for DERP-only */
+    if (p->endpoint_count > 0 && p->endpoints[0].ip != 0) {
+        uint8_t ea = (p->endpoints[0].ip >> 24) & 0xFF;
+        uint8_t eb = (p->endpoints[0].ip >> 16) & 0xFF;
+        uint8_t ec = (p->endpoints[0].ip >> 8) & 0xFF;
+        uint8_t ed = p->endpoints[0].ip & 0xFF;
+        IP4_ADDR(&wg_peer.endpoint_ip.u_addr.ip4, ea, eb, ec, ed);
+        wg_peer.endport_port = p->endpoints[0].port;
+    } else {
+        ip_addr_set_any(false, &wg_peer.endpoint_ip);
+        wg_peer.endport_port = 0;
+    }
+
+    wg_peer.keep_alive = 25;
+
+    u8_t wg_peer_idx = WIREGUARDIF_INVALID_INDEX;
+    err_t wg_err = wireguardif_add_peer(netif, &wg_peer, &wg_peer_idx);
+
+    if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX) {
+        p->wg_peer_index = wg_peer_idx;
+
+        /* Verify the WG internal peer key matches what we passed */
+        struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+        if (dev && wg_peer_idx < WIREGUARD_MAX_PEERS) {
+            struct wireguard_peer *wp = &dev->peers[wg_peer_idx];
+            bool key_match = (memcmp(wp->public_key, p->public_key, 32) == 0);
+            ESP_LOGI(TAG, "WG peer added: wg_idx=%d peer=%s internal_key=%02x%02x%02x%02x %s",
+                     wg_peer_idx, p->hostname,
+                     wp->public_key[0], wp->public_key[1],
+                     wp->public_key[2], wp->public_key[3],
+                     key_match ? "KEY_OK" : "KEY_MISMATCH!");
+        }
+
+        /* DON'T initiate handshakes to all peers on add.
+         * Tailscale uses lazy peer config: remote peers only add us to their
+         * wireguard-go when they need to send traffic. Our handshake initiations
+         * to idle peers get silently dropped (peer has no WG entry for us).
+         * Instead, we wait for the peer to initiate when they need to reach us.
+         * The WG session is established on-demand, matching Tailscale's model. */
+        ESP_LOGI(TAG, "WG peer ready (passive), waiting for peer-initiated handshake");
+    } else {
+        ESP_LOGW(TAG, "wireguardif_add_peer failed for %s: %d", p->hostname, wg_err);
+        p->wg_peer_index = -1;
+    }
+}
+
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
      * Still process updates for existing peers (they may become allowed later). */
@@ -460,7 +562,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     p->has_direct_path = false;
     p->best_ip = 0;
     p->best_port = 0;
-    p->wg_peer_index = -1;
+    /* Keep the existing wireguard-lwip peer index: re-adding the peer would
+     * replace the WG peer and WIPE its established session (and the handshake
+     * state), which would break an in-flight tunnel on every peer update.
+     * wg_register_peer() re-uses the index when the peer is already there. */
 
     char ip_str[16];
     microlink_ip_to_str(update->vpn_ip, ip_str);
@@ -469,79 +574,8 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
              p->public_key[0], p->public_key[1], p->public_key[2], p->public_key[3],
              p->public_key[4], p->public_key[5], p->public_key[6], p->public_key[7]);
 
-    /* Add to wireguard-lwip */
-    if (ml->wg_netif) {
-        struct netif *netif = (struct netif *)ml->wg_netif;
-
-        /* Convert peer public key to base64 */
-        char peer_b64[64];
-        key_to_base64(p->public_key, peer_b64, sizeof(peer_b64));
-
-        struct wireguardif_peer wg_peer;
-        wireguardif_peer_init(&wg_peer);
-
-        wg_peer.public_key = peer_b64;
-        wg_peer.preshared_key = NULL;
-
-        /* Allowed IP: PEER's VPN IP
-         * wireguard-lwip uses allowed_ip for TWO purposes:
-         * 1. Outbound routing: peer_lookup_by_allowed_ip() matches DESTINATION
-         *    IP to find which peer to route to (wireguardif.c:338)
-         * 2. Inbound validation: checks decrypted packet SOURCE IP matches
-         *    peer's allowed_source_ips (wireguardif.c:507)
-         * Must be set to the PEER's VPN IP for both to work correctly. */
-        uint8_t ip_a = (p->vpn_ip >> 24) & 0xFF;
-        uint8_t ip_b = (p->vpn_ip >> 16) & 0xFF;
-        uint8_t ip_c = (p->vpn_ip >> 8) & 0xFF;
-        uint8_t ip_d = p->vpn_ip & 0xFF;
-        IP4_ADDR(&wg_peer.allowed_ip.u_addr.ip4, ip_a, ip_b, ip_c, ip_d);
-        IP4_ADDR(&wg_peer.allowed_mask.u_addr.ip4, 255, 255, 255, 255);
-
-        /* Set endpoint if available, otherwise leave blank for DERP-only */
-        if (p->endpoint_count > 0 && p->endpoints[0].ip != 0) {
-            uint8_t ea = (p->endpoints[0].ip >> 24) & 0xFF;
-            uint8_t eb = (p->endpoints[0].ip >> 16) & 0xFF;
-            uint8_t ec = (p->endpoints[0].ip >> 8) & 0xFF;
-            uint8_t ed = p->endpoints[0].ip & 0xFF;
-            IP4_ADDR(&wg_peer.endpoint_ip.u_addr.ip4, ea, eb, ec, ed);
-            wg_peer.endport_port = p->endpoints[0].port;
-        } else {
-            ip_addr_set_any(false, &wg_peer.endpoint_ip);
-            wg_peer.endport_port = 0;
-        }
-
-        wg_peer.keep_alive = 25;
-
-        u8_t wg_peer_idx = WIREGUARDIF_INVALID_INDEX;
-        err_t wg_err = wireguardif_add_peer(netif, &wg_peer, &wg_peer_idx);
-
-        if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX) {
-            p->wg_peer_index = wg_peer_idx;
-
-            /* Verify the WG internal peer key matches what we passed */
-            struct wireguard_device *dev = (struct wireguard_device *)netif->state;
-            if (dev && wg_peer_idx < WIREGUARD_MAX_PEERS) {
-                struct wireguard_peer *wp = &dev->peers[wg_peer_idx];
-                bool key_match = (memcmp(wp->public_key, p->public_key, 32) == 0);
-                ESP_LOGI(TAG, "WG peer added: wg_idx=%d internal_key=%02x%02x%02x%02x %s",
-                         wg_peer_idx,
-                         wp->public_key[0], wp->public_key[1],
-                         wp->public_key[2], wp->public_key[3],
-                         key_match ? "KEY_OK" : "KEY_MISMATCH!");
-            }
-
-            /* DON'T initiate handshakes to all peers on add.
-             * Tailscale uses lazy peer config: remote peers only add us to their
-             * wireguard-go when they need to send traffic. Our handshake initiations
-             * to idle peers get silently dropped (peer has no WG entry for us).
-             * Instead, we wait for the peer to initiate when they need to reach us.
-             * The WG session is established on-demand, matching Tailscale's model. */
-            ESP_LOGI(TAG, "WG peer ready (passive), waiting for peer-initiated handshake");
-        } else {
-            ESP_LOGW(TAG, "wireguardif_add_peer failed: %d", wg_err);
-            p->wg_peer_index = -1;
-        }
-    }
+    /* Add to wireguard-lwip (no-op if already registered — keeps the session) */
+    wg_register_peer(ml, p);
 
     /* Persist to NVS for fast boot next time */
     ml_peer_nvs_save(p);
@@ -1547,6 +1581,29 @@ void ml_wg_mgr_task(void *arg) {
         /* Update VPN IP if coord already set it */
         wg_update_vpn_ip(ml);
         xEventGroupSetBits(ml->events, ML_EVT_WG_READY);
+
+        /* Register the NVS-cached peers with wireguard-lwip.
+         *
+         * ml_peer_nvs_load_all() fills ml->peers[] but leaves wg_peer_index=-1
+         * and — crucially — never calls wireguardif_add_peer(). So a peer that
+         * is only in the NVS cache has NO wireguard-lwip peer at all: the
+         * per-peer handshake trigger (ml_wg_mgr_trigger_handshake) and the
+         * session check (ml_wg_mgr_peer_is_up) both bail out on
+         * wg_peer_index < 0.
+         *
+         * The MapResponse long-poll only carries DELTAS, so an unchanged peer
+         * never produces an update and add_peer() is never called for it.
+         * Result: after a reboot the cached peers are unusable — the tunnel to
+         * them can never be established, and the TCP/UDP API (which waits for
+         * peer_is_up) always fails with EHOSTUNREACH.
+         *
+         * Register them here so the cached peers are immediately usable.
+         */
+        for (int i = 0; i < ml->peer_count; i++) {
+            ml_peer_t *p = &ml->peers[i];
+            if (!p->active || p->wg_peer_index >= 0) continue;
+            wg_register_peer(ml, p);
+        }
     }
 
     ESP_LOGI(TAG, "Accepting peer updates");
