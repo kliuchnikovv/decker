@@ -23,6 +23,19 @@ typedef enum {
   NET_LINK_MODE_SNIFFER = 1,  // plain-text UART on the same GPIO43/44 pads
 } net_link_mode_t;
 
+// Why the link is (not) up. The status bar shows this so the user can tell
+// "the C6 is unplugged" from "the C6 is in sniffer mode" from "the C6 is up
+// but has no WiFi" — a bare "no link" hides all three.
+typedef enum {
+  NET_LINK_STATE_DOWN = 0,      // link task not started / link not up yet
+  NET_LINK_STATE_CONNECTING,    // eppp client is talking to the C6
+  NET_LINK_STATE_UP,            // PPP up, default route installed
+  NET_LINK_STATE_SNIFFER_ROLE,  // deck is in sniffer role: no eppp by design
+} net_link_state_t;
+
+// Current link state (for the status bar).
+net_link_state_t net_link_state(void);
+
 // Bring the eppp SPI client up to the C6, NON-BLOCKING: spawns a background task
 // that runs eppp_connect() (which blocks until the link is up or retries while
 // the C6 is absent), then installs the default route + DNS. Returns true once the

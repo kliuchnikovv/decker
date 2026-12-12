@@ -153,7 +153,12 @@ void deck_loop()
   auto dispatch_key = [](uint8_t k) {
     if (current_app >= 0 && k == CK_ESC) {
       bool kept = deck_app_list()[current_app]->handle_key(k);
-      if (!kept) current_app = -1;
+      if (!kept) {
+        // Let the app release whatever it claimed before the launcher takes
+        // over (e.g. app-sniffer frees the GPIO43/44 pads it muxed to UART).
+        if (deck_app_list()[current_app]->exit) deck_app_list()[current_app]->exit();
+        current_app = -1;
+      }
     } else if (current_app < 0) {
       launcher_key(k);
     } else {

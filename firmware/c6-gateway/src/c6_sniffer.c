@@ -270,6 +270,11 @@ void c6_sniffer_run(void) {
   esp_ieee802154_set_rx_when_idle(true);
   esp_ieee802154_receive();
   uart_line("# sniffer started\n");
+  // Announce the role so the deck can tell "the C6 is in the other role"
+  // from "the C6 is dead". The deck's role flag lives on the deck, the C6's
+  // on the C6, and nothing synchronises them automatically (the control
+  // channel rides on eppp and does not exist in sniffer role).
+  uart_line("# role=sniffer\n");
   ESP_LOGI(TAG, "sniffer role: 802.15.4 promiscuous on ch%d, UART TX=GPIO%d RX=GPIO%d",
            SNIFF_CHANNEL, SNIFF_UART_TX_PIN, SNIFF_UART_RX_PIN);
 

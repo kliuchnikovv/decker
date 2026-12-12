@@ -75,9 +75,33 @@ void draw_status_bar()
     lx = 26 + u8g2->getStrWidth(s.c_str()) + 6;
   } else {
     u8g2->setFont(u8g2_font_6x10_tf);
-    const char *msg = net_link_up() ? "no wifi" : "no link";
+    // Say WHY there is no link. "no link" alone hid three different
+    // situations: the deck is in sniffer role (no eppp by design), the link
+    // task is still talking to the C6, and the C6 is up but has no WiFi.
+    const char *msg;
+    switch (net_link_state()) {
+      case NET_LINK_STATE_SNIFFER_ROLE: msg = "sniffer";  break;
+      case NET_LINK_STATE_CONNECTING:   msg = "linking";  break;
+      case NET_LINK_STATE_UP:           msg = "no wifi";  break;  // PPP up, C6 has no WiFi
+      case NET_LINK_STATE_DOWN:
+      default:                          msg = "no C6";    break;  // no link, no C6 answering
+    }
     u8g2->drawStr(4, STATUS_H - 5, msg);
     lx = 4 + u8g2->getStrWidth(msg) + 6;
+  }
+  // Sniffer role: the C6's radio is doing 802.15.4 capture instead of WiFi,
+  // so there is no SSID and no VPN — but the deck IS receiving frames. Show a
+  // small radio-wave glyph so the state is unmistakable rather than a bare
+  // "sniffer" word next to a dead signal indicator.
+  if (c6_role() == C6Role::Sniffer) {
+    const int cx = lx + 5, cy = STATUS_H / 2;
+    u8g2->drawPixel(cx, cy - 4);
+    u8g2->drawPixel(cx, cy + 4);
+    u8g2->drawVLine(cx - 2, cy - 3, 7);
+    u8g2->drawVLine(cx + 2, cy - 3, 7);
+    u8g2->drawVLine(cx - 4, cy - 2, 5);
+    u8g2->drawVLine(cx + 4, cy - 2, 5);
+    lx += 14;
   }
 
   // Network glyphs sit together on the left, just past the SSID, growing right:
@@ -90,8 +114,7 @@ void draw_status_bar()
     u8g2->drawGlyph(lx + 3, 14, 0xF293);
     if (ble_connected()) u8g2->drawFrame(lx - 1, 1, slot + 2, STATUS_H - 2);
     lx += slot + 4;
-  }
-  // Tailscale (VPN) shield. The tunnel runs on the C6, so the state comes from
+  }  // Tailscale (VPN) shield. The tunnel runs on the C6, so the state comes from
   // the C6's cached status (vpn.state), not the legacy S3-side ts_up flag (which
   // is never set any more — the client lives on the C6).
   //   filled   = tunnel up (vpn.state == "connected")

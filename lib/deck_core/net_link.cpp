@@ -4,6 +4,7 @@
 // exactly the Phase-1 finding #3 recipe. Here it runs in a background task so the
 // deck boots into the launcher regardless of whether the C6 is powered.
 #include "net_link.h"
+#include "deck_core.h"      // deck::C6Role / deck::c6_role()
 
 #include <Arduino.h>
 #include <Preferences.h>
@@ -56,6 +57,7 @@ static const char *TAG = "net_link";
 static volatile bool  s_up      = false;
 static volatile bool  s_running = false;   // a link task is live
 static esp_netif_t   *s_netif   = nullptr;
+static volatile net_link_state_t s_state = NET_LINK_STATE_DOWN;
 
 // ---------------------------------------------------------------------------
 // Role flag — which transport the deck expects on the C6 link.
@@ -159,6 +161,7 @@ static void net_link_task(void *)
 
   s_netif = n;
   s_up    = true;
+  s_state = NET_LINK_STATE_UP;
   vTaskDelete(nullptr);
 }
 
@@ -183,6 +186,7 @@ bool net_link_start(void)
     // running"). The default 256 B is ~22 ms at 115200.
     Serial1.setRxBufferSize(4096);
     Serial1.begin(115200, SERIAL_8N1, LINK_SNIFF_RX, LINK_SNIFF_TX);
+    s_state = NET_LINK_STATE_SNIFFER_ROLE;
     ESP_LOGW(TAG, "role=sniffer: GPIO44/43 = UART (RX/TX); no eppp");
     s_running = true;                   // nothing else to start; keep idempotency
     return true;
@@ -195,12 +199,23 @@ bool net_link_start(void)
   esp_event_loop_create_default();
 
   s_running = true;
+  s_state = NET_LINK_STATE_CONNECTING;
   if (xTaskCreate(net_link_task, "net_link", 4096, nullptr, 5, nullptr) != pdPASS) {
     ESP_LOGE(TAG, "failed to spawn link task");
     s_running = false;
+    s_state = NET_LINK_STATE_DOWN;
     return false;
   }
   return true;
 }
 
 bool net_link_up(void) { return s_up; }
+
+net_link_state_t net_link_state(void) { return s_state; }
+
+namespace deck {
+C6Role c6_role() {
+  return net_link_mode_get() == NET_LINK_MODE_SNIFFER ? C6Role::Sniffer
+                                                      : C6Role::Gateway;
+}
+}  // namespace deck

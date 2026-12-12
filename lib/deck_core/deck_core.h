@@ -15,6 +15,11 @@ struct App {
   void (*enter)();
   bool (*handle_key)(uint8_t k);   // return false from an Esc handler to exit the app
   void (*render)();
+  // Optional: called when the app is left (the user exits to the launcher).
+  // Use it to release hardware the app claimed, so the next app (and the
+  // status bar) see a clean machine. nullptr = nothing to undo. Existing
+  // apps may omit it (the trailing field defaults to nullptr).
+  void (*exit)();
 };
 
 void deck_register_app(App *a);
@@ -71,6 +76,20 @@ namespace deck {
   bool   wifi_connected();
   int    wifi_rssi();
   String wifi_ssid();
+
+  // ---- C6 link role ----
+  // The C6 runs one role at a time: gateway (WiFi/NAPT/tailnet over an eppp
+  // PPP link) XOR sniffer (802.15.4 capture as plain text over UART). The role
+  // is persisted in the deck's NVS and survives a reboot; both boards must
+  // agree, and the C6 is switched first (the control channel rides on eppp,
+  // so it is gone once the C6 is in sniffer mode).
+  enum class C6Role : uint8_t {
+    Gateway = 0,  // eppp PPP over SPI on GPIO43/44
+    Sniffer = 1,  // plain-text UART on the same GPIO43/44 pads
+  };
+  // The role the deck is configured for (read from NVS).
+  C6Role c6_role();
+
   // Open a TCP socket to a Tailscale peer THROUGH the WG tunnel and return its
   // fd (or -1). Unlike a cold connect(), this triggers the WG handshake to the
   // peer and waits for the tunnel, so the SYN actually reaches a 100.x host over
