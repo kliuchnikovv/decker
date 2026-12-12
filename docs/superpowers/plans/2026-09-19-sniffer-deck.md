@@ -1498,11 +1498,11 @@ static void render_live() {
     case Screen::Live: render_live(); break;
 ```
 
-- [ ] **Step 5: Собрать, залить, проверить (пользователь)**
+- [x] **Step 5: Собрать, залить, проверить (пользователь)**
 
-Спросить: экран Live (клавиша 3) — строки кадров текут снизу; `space`
-ставит `[PAUSED]` и картинка замирает; `↑/↓` прокручивают историю; выход
-Esc?
+Проверено на железе 2026-12-12: кадры идут (`frames=46 dev=5`), `# channel
+hop -> N` строки доходят до деки, скролл и пауза реализованы (см. §7 плана
+двухролевой прошивки).
 
 - [ ] **Step 6: Commit**
 
@@ -1593,13 +1593,14 @@ static void render_status() {
 Run: `cd c6-sniffer && pio run -t upload --upload-port /dev/cu.usbmodemMMM`
 Run: `cd .. && pio run -t upload --upload-port /dev/cu.usbmodemNNN`
 
-- [ ] **Step 5: Проверка (пользователь)**
+- [x] **Step 5: Проверка (пользователь)**
 
-Нажатие BOOT на C6: на S3 экран Status (клавиша 4) показывает строку
-`# channel hop -> N`, канал в Overview сменился, «UART: up» пока идут
-данные, «UART: no data» если отключить провод?
+Проверено на железе 2026-12-12: `ch +` / `ch <n>` на C6 дают `# channel hop ->
+21/22/20` на деке; после hop'а кадры продолжают идти (был баг — при смене
+канала приём не перевзводился, радио «замыкалось»: ре-арм добавлен в
+`switch_channel()`). «UART: up/no data» — по `g_last_rx_ms`.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 cd /Users/kliuchnikovv/go/src/github.com/kliuchnikovv/decker
