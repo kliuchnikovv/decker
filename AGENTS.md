@@ -29,9 +29,18 @@
 | Датчики I²C | 0x18 (ES8311), 0x40 (что-то бортовое, конфликтует с колесом), 0x51 (PCF85063 RTC), 0x70 (SHTC3), 0x5F (CardKB) |
 | MCU | ESP32-S3, 16MB Flash / 8MB PSRAM (`qio_opi`) |
 
-Колесо (carotoe M5-Scroll clone, I²C 0x40) — **ещё не пришло**. Когда будет:
-0x40 конфликтует с бортовым — потребуется вторая I²C-шина через
-свободные GPIO (1/2/3/17 разведены на pin-header).
+Колесо (carotoe M5-Scroll clone, I²C 0x40) — на второй I²C-шине (`Wire1`),
+SDA=GPIO1, SCL=GPIO2. **GP1/GP2 принадлежат колесу** — не отдавать под UART.
+
+Сниффер C6 — UART на S3: **RX=GPIO44, TX=GPIO43** (площадки UART0, на
+P1-header: пин 10 = U0RXD, пин 12 = U0TXD). Раньше был GP1/GP17, но GP1 —
+это SDA колеса: `Serial1.begin()` пере-муксит его на UART1-RX и шина колеса
+умирает до конца загрузки (в `wheel_begin()` единственный `Wire1.begin()`,
+повторного вызова нет).
+
+P1-header (2×8): пин 1 GND · 2 GND · 3 GPIO0(BOOT) · 4 USB'_N · 5 GPIO1 ·
+6 GPIO2 · 7 GPIO3 · 8 GPIO17 · 9 GPIO18 · 10 GPIO44(U0RXD) · 11 GPIO43(U0TXD) ·
+12 GPIO17 · 13 ESP32_SCL(GPIO14) · 14 GPIO18 · 15 ESP32_SDA(GPIO13) · 16 VSYS.
 
 **USB на маке:** порт `/dev/cu.usbmodem*`. Один физический порт мака
 глючит для esptool (заливка виснет на 5+ минут). Если такое — попросить

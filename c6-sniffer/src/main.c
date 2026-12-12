@@ -8,8 +8,15 @@
 #include "freertos/queue.h"
 
 #define UART_PORT   UART_NUM_1
-#define UART_TX_PIN 5     // -> S3 GP1 (RX). Подтвердить по silk C6.
-#define UART_RX_PIN 4     // <- S3 GP17 (TX)
+// C6-side UART pins (unchanged). The S3 side moved from GP1/GP17 to
+// GP44/GP43 (the board's UART0 pads on the P1 header) to stop clashing with
+// the scroll wheel, which sits on I2C1 with SDA=GPIO1 on the S3.
+//
+//   S3 GP43 (TX) ---> C6 GPIO4  (RX)
+//   S3 GP44 (RX) <--- C6 GPIO5  (TX)
+//   GND           ---  GND
+#define UART_TX_PIN 5     // -> S3 GP44 (RX)
+#define UART_RX_PIN 4     // <- S3 GP43 (TX)
 #define SNIFF_CHANNEL 20   // user's Zigbee network channel (found by scan). Task 11 adds BOOT hop.
 
 static void uart_init(void) {

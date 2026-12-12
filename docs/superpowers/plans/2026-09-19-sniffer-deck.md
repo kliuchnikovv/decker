@@ -23,9 +23,11 @@ PlatformIO, Unity (native unit tests).
 - **Границы (жёстко):** только пассивный RX. НЕ реализовывать TX/инъекцию,
   deauth, глушение, спуфинг, подбор ключей, любые атаки. Из референс-кода C6
   переносить ТОЛЬКО приёмную часть.
-- **Провод:** S3 GP17(TX)→C6 RX, S3 GP1(RX)←C6 TX, GND↔GND. На S3 НЕ трогать
-  GP18 (KEY), GP19/20 (USB), GP0 (BOOT). На C6 НЕ использовать strapping
-  8/9/15 и USB-JTAG 12/13 для UART.
+- **Провод:** S3 GP43(TX)→C6 RX, S3 GP44(RX)←C6 TX, GND↔GND. На S3 НЕ трогать
+  GP18 (KEY), GP19/20 (USB), GP0 (BOOT), GP1/GP2 (I²C скролл-колеса). На C6 НЕ
+  использовать strapping 8/9/15 и USB-JTAG 12/13 для UART.
+  (Изначально было GP17/GP1 — но GP1 занят I²C1-SDA колеса, и `Serial1.begin()`
+  пере-муксил GP1 на UART1-RX, убивая шину колеса до конца загрузки.)
 - **UART:** 115200 8N1, ASCII, разделитель `,`, конец строки `\n`.
 - **Контракт строк:** `F,<ch>,<type>,<src>,<dst>,<rssi>,<lqi>` (кадр);
   `S,<total>,<uniq>,<ch>` (сводка ~1Гц); `#<text>` (статус C6). `type` ∈
@@ -783,8 +785,8 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>" && cd -
 
 using namespace sniffer;
 
-static const int PIN_RX = 1;    // S3 GP1  <- C6 TX
-static const int PIN_TX = 17;   // S3 GP17 -> C6 RX
+static const int PIN_RX = 44;   // S3 GP44 (U0RXD) <- C6 TX
+static const int PIN_TX = 43;   // S3 GP43 (U0TXD) -> C6 RX
 
 enum class Screen { Overview, Devices, Live, Status };
 
@@ -999,8 +1001,8 @@ idf_component_register(SRCS "main.c" INCLUDE_DIRS ".")
 #include "freertos/task.h"
 
 #define UART_PORT   UART_NUM_1
-#define UART_TX_PIN 5     // -> S3 GP1 (RX). Подтвердить по silk C6.
-#define UART_RX_PIN 4     // <- S3 GP17 (TX)
+#define UART_TX_PIN 5     // -> S3 GP44 (RX)
+#define UART_RX_PIN 4     // <- S3 GP43 (TX)
 #define SNIFF_CHANNEL 15
 
 static void uart_init(void) {
@@ -1096,7 +1098,7 @@ Run: `cd c6-sniffer && pio run -t upload --upload-port /dev/cu.usbmodemMMM`
 
 - [ ] **Step 3: Соединить платы проводом**
 
-S3 GP17 → C6 GPIO4(RX); S3 GP1 ← C6 GPIO5(TX); GND↔GND. Питание — каждый
+S3 GP43 → C6 GPIO4(RX); S3 GP44 ← C6 GPIO5(TX); GND↔GND. Питание — каждый
 по своему USB.
 
 - [ ] **Step 4: Проверка loopback (подтверждает пользователь)**

@@ -28,7 +28,13 @@
 | Кнопки клавы | Enter=0x0D, Bksp=0x08, Esc=0x1B, ←↑↓→=0xB4/0xB5/0xB6/0xB7, Tab=0x09, Fn+Tab=0x8C |
 | Датчики I²C | 0x18 (ES8311), 0x40 (ES7210 mic ADC), 0x51 (PCF85063 RTC), 0x70 (SHTC3), 0x5F (CardKB) |
 | Колесо | carotoe M5-Scroll clone, **3.3V**, I²C 0x40 на второй шине (`Wire1`). SDA=GPIO1, SCL=GPIO2, VCC=3V3, GND=GND (pin-header). **Не** параллелить с CardKB — 0x40 конфликтует с ES7210 на первичной шине. Chip 3.3V-only: при 5V VCC проседает до ~1.2V и колесо не отвечает. |
+| Сниффер C6 | ESP32-C6 (802.15.4), UART 115200 на `Wire`-стороне S3: **RX=GPIO44, TX=GPIO43** (штатные площадки UART0, выведены на P1-header: пин 10 = U0RXD, пин 12 = U0TXD). Консоль деки — USB-CDC, поэтому UART0 свободен. C6-сторона: RX=GPIO4, TX=GPIO5. **GP1/GP2 — только колесо**: `Serial1.begin()` пере-муксит GP1 с I2C1-SDA на UART1-RX и убивает шину колеса до конца загрузки (`Wire1.begin()` вызывается один раз в `wheel_begin()` при boot). |
 | MCU | ESP32-S3, 16MB Flash / 8MB PSRAM (`qio_opi`) |
+
+**Распиновка P1-header (2×8, 2.54 мм) — Waveshare ESP32-S3-RLCD-4.2:**
+пин 1 GND · 2 GND · 3 GPIO0(BOOT) · 4 USB'_N · 5 GPIO1 · 6 GPIO2 ·
+7 GPIO3 · 8 GPIO17 · 9 GPIO18 · 10 GPIO44(U0RXD) · 11 GPIO43(U0TXD) ·
+12 GPIO17 · 13 ESP32_SCL(GPIO14) · 14 GPIO18 · 15 ESP32_SDA(GPIO13) · 16 VSYS.
 
 Протокол колеса (по-живому найден, доки нет): reg `0x10` byte 0 — 8-bit
 счётчик позиции (wrap-around, ±1 за клик); reg `0x20` byte 0 — кнопка
@@ -126,6 +132,8 @@ wrap) и reg 0x20 (кнопка). Ядро синтезирует rotation → `
     `\x1b[5~` / `\x1b[6~` (Page Up / Page Down) удалённому TUI
   - Иначе → локальный scrollback (см. ниже). Любая другая клавиша
     моментально snap-back к live-курсору
+- **app-sniffer** — нормализует `K_WHEEL_UP/DOWN` → `K_UP/K_DOWN` в начале
+  `sniffer_key()`
 - Если колесо не подключено (`wheel_present=false`) — тихо no-op
 
 ### SSH scrollback (locally-cached history)
