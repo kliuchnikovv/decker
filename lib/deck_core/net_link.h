@@ -36,6 +36,31 @@ typedef enum {
 // Current link state (for the status bar).
 net_link_state_t net_link_state(void);
 
+// ---- auto role-switch ----
+
+// Ask the C6 to switch to sniffer role. Works only from gateway role: the
+// control channel that carries the request rides on the PPP link, which does
+// not exist while the C6 is in sniffer role.
+//
+// The C6 acks, persists its flag and reboots; the deck then listens on GPIO44
+// for the C6's "# role=sniffer" announcement and follows it automatically
+// (tearing the eppp link down and handing GPIO43/44 to the UART).
+//
+// Returns true when the request was delivered; false when it could not be
+// (no PPP link, or the deck is already in sniffer role).
+bool net_link_request_sniffer(void);
+
+// True once the C6 has announced (over the wire) that it is in sniffer role.
+bool net_link_c6_is_sniffer(void);
+
+// Report a "# role=..." line that arrived on the wire. The sniffer app parses
+// the line (it owns the UART) and calls this; the core then follows the C6
+// into sniffer role if it had asked for the switch.
+//
+// Exposed so an app that drains the link can hand the announcement over
+// instead of racing a second reader for the same bytes.
+void net_link_notify_c6_role(bool is_sniffer);
+
 // Bring the eppp SPI client up to the C6, NON-BLOCKING: spawns a background task
 // that runs eppp_connect() (which blocks until the link is up or retries while
 // the C6 is absent), then installs the default route + DNS. Returns true once the

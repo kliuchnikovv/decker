@@ -48,6 +48,14 @@ int  c6_known(char ssids[][33], int max);
 // Query live WiFi + VPN status from the C6. Returns false on offline/error.
 bool c6_status(c6_status_t *out);
 
+// Ask the C6 to switch role ("gateway" | "sniffer"). The C6 persists the flag
+// and reboots into it. Only reachable while the C6 is in gateway role: the
+// control channel rides on the PPP link, which does not exist in sniffer role.
+//
+// Returns true once the C6 has ACKED the request (it acks before rebooting),
+// not once the switch has happened.
+bool c6_set_mode(const char *mode);
+
 // Enable/disable the tailnet client on the C6. Returns the ok flag.
 bool c6_vpn_enable(bool on);
 bool c6_vpn_set_auth_key(const char *auth_key);

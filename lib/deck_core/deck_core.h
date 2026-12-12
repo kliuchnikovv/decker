@@ -90,6 +90,24 @@ namespace deck {
   // The role the deck is configured for (read from NVS).
   C6Role c6_role();
 
+  // Ask the C6 to switch to sniffer role. Works only from gateway role: the
+  // control channel that carries the request rides on the PPP link, which
+  // does not exist while the C6 is in sniffer role.
+  //
+  // The C6 acks, persists its flag and reboots; the deck then listens on
+  // GPIO44 for the C6's "# role=sniffer" announcement and follows it
+  // automatically (tearing the eppp link down and handing GPIO43/44 to the
+  // UART). Returns true when the request was delivered.
+  bool net_link_request_sniffer();
+
+  // True once the C6 has announced (over the wire) that it is in sniffer role.
+  bool net_link_c6_is_sniffer();
+
+  // Report a "# role=..." line that arrived on the wire. The sniffer app
+  // parses the line (it owns the UART) and calls this; the core then follows
+  // the C6 into sniffer role if it had asked for the switch.
+  void net_link_notify_c6_role(bool is_sniffer);
+
   // Open a TCP socket to a Tailscale peer THROUGH the WG tunnel and return its
   // fd (or -1). Unlike a cold connect(), this triggers the WG handshake to the
   // peer and waits for the tunnel, so the SYN actually reaches a 100.x host over

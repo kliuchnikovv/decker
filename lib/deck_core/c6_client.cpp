@@ -192,6 +192,26 @@ int c6_known(char ssids[][33], int max)
   return count;
 }
 
+// Ask the C6 to switch role. The C6 persists the flag to its NVS and
+// reboots into the new role ("mode=sniffer" -> it stops being an eppp
+// server and starts streaming 802.15.4 frames as text over UART).
+//
+// Only reachable while the C6 is in GATEWAY role: the control channel rides
+// on the PPP link, and there is no PPP link once the C6 is in sniffer role.
+// So this is the one-way door — switching TO sniffer.
+//
+// The C6 acks BEFORE rebooting, so a true return means "the switch was
+// accepted", not "the switch has happened": the C6 comes back a second
+// later. The deck then waits for the C6's "# role=sniffer" line on the UART.
+bool c6_set_mode(const char *mode)
+{
+  if (!mode) return false;
+  char req[64];
+  snprintf(req, sizeof(req), "{\"cmd\":\"mode\",\"mode\":\"%s\"}", mode);
+  // The C6 reboots right after acking, so give it a moment to answer.
+  return c6_simple(req, 4);
+}
+
 bool c6_status(c6_status_t *out)
 {
   memset(out, 0, sizeof(*out));

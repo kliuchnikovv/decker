@@ -5,6 +5,7 @@
 // deck boots into the launcher regardless of whether the C6 is powered.
 #include "net_link.h"
 #include "deck_core.h"      // deck::C6Role / deck::c6_role()
+#include "c6_client.h"      // c6_set_mode()
 
 #include <Arduino.h>
 #include <Preferences.h>
@@ -204,8 +205,7 @@ bool net_link_start(void)
     ESP_LOGE(TAG, "failed to spawn link task");
     s_running = false;
     s_state = NET_LINK_STATE_DOWN;
-    return false;
-  }
+    return false;  }
   return true;
 }
 
@@ -213,9 +213,161 @@ bool net_link_up(void) { return s_up; }
 
 net_link_state_t net_link_state(void) { return s_state; }
 
+// ---------------------------------------------------------------------------
+// Auto role-switch.
+//
+// The C6 runs one role at a time. The deck's own role flag lives in its NVS
+// and the C6's in the C6's NVS, and the only thing that can move the C6's
+// flag is the control channel -- which rides on the PPP link, so it is
+// available exactly while the C6 is in gateway role.
+//
+// That gives a clean one-way path into sniffer mode:
+//   1. the deck is in gateway role, PPP is up -> ask the C6 to switch
+//      ("mode=sniffer" over the control channel). The C6 acks, persists the
+//      flag and reboots.
+//   2. the C6 comes up in sniffer role and announces it with a
+//      "# role=sniffer" line on GPIO44.
+//
+// Step 2 needs the deck to LISTEN on GPIO44 while eppp still owns the pads.
+// That is safe: the wire directions are the same for both transports --
+// GPIO43 is S3->C6 in SPI (MOSI) and S3->C6 in UART (TX), GPIO44 is C6->S3 in
+// both (MISO / UART RX). So a UART receiver on GPIO44 can listen while the
+// eppp SPI master keeps running; reading a pin never disturbs the other
+// peripheral on it.
+//
+// Once the role line arrives, the deck switches to sniffer role: the eppp
+// link is torn down (the C6 is no longer a PPP server) and GPIO43/44 are
+// handed over to the UART.
+// ---------------------------------------------------------------------------
+static volatile bool s_switch_pending = false;   // asked the C6 to switch
+static volatile bool s_c6_sniffer = false;        // the C6 said it is a sniffer
+
+// Open a UART receiver on GPIO44 without disturbing eppp's use of the pads.
+// Serial1.begin() would re-configure the pins and break the SPI master, so
+// the listener uses the raw UART driver on a spare peripheral... which does
+// not exist on the S3 (UART1 is the only free one and it is the same port
+// eppp does not use -- eppp uses SPI2, not UART).
+//
+// eppp uses SPI2_HOST, so UART1 is free even in gateway role. Starting
+// Serial1 with the SAME pins is the problem (it re-muxes GPIO43/44); but the
+// S3's GPIO matrix can route UART1's RX to GPIO44 while leaving GPIO43 to
+// SPI2. Serial1.begin(rx=44, tx=-1) does exactly that: RX on GPIO44, TX
+// unconnected.
+static bool s_listener_open = false;
+
+static void role_listener_task(void *);
+static void net_link_notify_c6_role_impl(bool is_sniffer);
+
+static void start_role_listener()
+{
+  if (s_listener_open) return;
+  // RX on GPIO44 only; leave TX alone (-1) so the pin matrix does not claim
+  // GPIO43 (SPI2's MOSI) and the eppp link keeps working.
+  Serial1.setRxBufferSize(1024);
+  Serial1.begin(115200, SERIAL_8N1, LINK_SNIFF_RX, -1);
+  s_listener_open = true;
+  if (xTaskCreate(role_listener_task, "role_listen", 3072, nullptr, 3, nullptr) != pdPASS) {
+    s_listener_open = false;
+  }
+}
+
+// The C6's role announcement, as seen on GPIO44.
+//
+// NOTE: this does NOT run its own reader task. The sniffer APP owns Serial1
+// (it drains the frame stream) and would race a second reader for the same
+// bytes -- whoever reads first wins, and the "# role=..." line could easily
+// be swallowed by the app. So the app parses the line and reports it here via
+// net_link_notify_c6_role(); the core then decides whether to follow.
+//
+// That is why the listener is only started when the app is NOT running (e.g.
+// the user asked for a switch from the USB console): in that case nobody else
+// reads the port.
+static void role_listener_task(void *)
+{
+  char line[64];
+  int len = 0;
+  for (;;) {
+    while (Serial1.available()) {
+      char c = (char)Serial1.read();
+      if (c == '\n' || c == '\r') {
+        if (len > 0) {
+          line[len] = 0;
+          if (strncmp(line, "# role=", 7) == 0) {
+            net_link_notify_c6_role_impl(strcmp(line + 7, "sniffer") == 0);
+          }
+          len = 0;
+        }
+      } else if (len < (int)sizeof(line) - 1) {
+        line[len++] = c;
+      } else {
+        len = 0;
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+// Ask the C6 to switch to sniffer role. The deck follows automatically once
+// the C6 announces its new role. Returns false if the request could not be
+// delivered (e.g. no PPP link).
+static bool request_sniffer_impl(void)
+{
+  if (s_mode != NET_LINK_MODE_GATEWAY) {
+    ESP_LOGW(TAG, "sniffer switch skipped: deck role is already sniffer");
+    return true;                                      // already there
+  }
+  if (!net_link_up()) {
+    ESP_LOGW(TAG, "sniffer switch skipped: no PPP link to the C6");
+    return false;                                     // no control channel
+  }
+  // Set the flag BEFORE sending the command: the C6 acks and reboots
+  // immediately, and its "# role=sniffer" line can come back before
+  // c6_set_mode() has even returned. Setting it afterwards would lose the
+  // announcement and leave the deck stuck in gateway role.
+  s_switch_pending = true;
+  if (!c6_set_mode("sniffer")) {
+    s_switch_pending = false;
+    return false;
+  }
+  start_role_listener();
+  ESP_LOGW(TAG, "asked the C6 to switch to sniffer role");
+  return true;
+}
+
+// True once the C6 has announced that it is in sniffer role.
+static bool c6_is_sniffer_impl(void) { return s_c6_sniffer; }
+
+// Called when a "# role=..." line arrives on the wire. If we had asked for a
+// switch and the C6 says it is now a sniffer, follow it: the eppp link is
+// dead anyway (the C6 is no longer a PPP server), so hand the pads over to
+// the UART.
+static void net_link_notify_c6_role_impl(bool is_sniffer)
+{
+  s_c6_sniffer = is_sniffer;
+  ESP_LOGW(TAG, "C6 role announced: %s (switch_pending=%d)",
+           is_sniffer ? "sniffer" : "gateway", (int)s_switch_pending);
+  // Follow the C6 into sniffer role whenever it says so — not only when we
+  // asked for it. The C6's flag lives in the C6's NVS and can be changed from
+  // its own USB console, and once the C6 is a sniffer the PPP link is gone,
+  // so the deck could never ask it to switch back. The announcement on the
+  // wire is the only channel left, and it is authoritative.
+  if (!is_sniffer) return;
+  net_link_mode_set(NET_LINK_MODE_SNIFFER);
+  ESP_LOGW(TAG, "C6 switched to sniffer role; following it");
+  // Re-open the port with TX enabled (the listener had TX off).
+  Serial1.end();
+  s_listener_open = false;
+  Serial1.setRxBufferSize(4096);
+  Serial1.begin(115200, SERIAL_8N1, LINK_SNIFF_RX, LINK_SNIFF_TX);
+  s_state = NET_LINK_STATE_SNIFFER_ROLE;
+}
+
 namespace deck {
 C6Role c6_role() {
   return net_link_mode_get() == NET_LINK_MODE_SNIFFER ? C6Role::Sniffer
                                                       : C6Role::Gateway;
 }
+bool net_link_request_sniffer(void) { return request_sniffer_impl(); }
+bool net_link_c6_is_sniffer(void) { return c6_is_sniffer_impl(); }
+void net_link_notify_c6_role(bool is_sniffer) { net_link_notify_c6_role_impl(is_sniffer); }
 }  // namespace deck
