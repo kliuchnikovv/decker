@@ -38,6 +38,12 @@ P1-header: пин 10 = U0RXD, пин 12 = U0TXD). Раньше был GP1/GP17, 
 умирает до конца загрузки (в `wheel_begin()` единственный `Wire1.begin()`,
 повторного вызова нет).
 
+C6 работает в одной роли за раз (одно радио 2.4 ГГц): **шлюз ⊻ сниффер**.
+Роль = NVS `c6cfg/mode` на C6. Те же припаянные 43/44 несут и SPI (шлюз),
+и UART (сниффер); C6-сторона 19/20. Переключение явное, **сначала C6**
+(`mode sniffer` по USB-консоли C6), затем S3 (`mode sniffer` по USB-консоли
+деки). План: `docs/superpowers/plans/2026-12-12-decker-c6-dual-role-sniffer-gateway.md`.
+
 P1-header (2×8): пин 1 GND · 2 GND · 3 GPIO0(BOOT) · 4 USB'_N · 5 GPIO1 ·
 6 GPIO2 · 7 GPIO3 · 8 GPIO17 · 9 GPIO18 · 10 GPIO44(U0RXD) · 11 GPIO43(U0TXD) ·
 12 GPIO17 · 13 ESP32_SCL(GPIO14) · 14 GPIO18 · 15 ESP32_SDA(GPIO13) · 16 VSYS.
