@@ -2,7 +2,26 @@
 // gateway. Replaces the S3-side native WiFi driver (Task 4): the C6 owns the
 // radio + NAPT, the S3 is a thin PPP client and reaches the LAN/internet through
 // the link's default route. See docs/apps-architecture.md / phase3 plan Task 4.
+//
+// The C6 runs one role at a time: gateway (WiFi + NAPT + tailnet) XOR sniffer
+// (802.15.4 promiscuous RX). The deck selects which transport to use on the
+// shared GPIO43/44 wires with net_link_mode_t.
 #pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include <Arduino.h>
+
+// Which role the C6 is expected to be running. Persisted in the deck's NVS
+// (namespace "decklink", key "mode") and read at boot.
+//
+// The C6's own flag lives on the C6 (firmware/c6-gateway, namespace "c6cfg",
+// key "mode"). Both must be set consistently; the C6 is switched FIRST,
+// because the control channel that could carry the request rides on eppp and
+// is therefore gone once the C6 is in sniffer mode.
+typedef enum {
+  NET_LINK_MODE_GATEWAY = 0,  // eppp PPP over SPI (default; the deck's network)
+  NET_LINK_MODE_SNIFFER = 1,  // plain-text UART on the same GPIO43/44 pads
+} net_link_mode_t;
 
 // Bring the eppp SPI client up to the C6, NON-BLOCKING: spawns a background task
 // that runs eppp_connect() (which blocks until the link is up or retries while
@@ -10,8 +29,25 @@
 // task is spawned — NOT once the link is up (use net_link_up for that), so
 // deck_setup never stalls on a missing/powered-down C6. Idempotent: a second call
 // while a link task is already running is a no-op.
+//
+// In NET_LINK_MODE_SNIFFER this does NOT start eppp: the GPIO43/44 pads are left
+// to the sniffer app's UART. Returns true (nothing to start).
 bool net_link_start(void);
 
 // True once the PPP link to the C6 is up and carrying the default route; false
-// before that and whenever the C6/link is down.
+// before that and whenever the C6/link is down. Always false in sniffer mode.
 bool net_link_up(void);
+
+// ---- role flag ----
+
+// The role the deck is currently configured for (read from NVS on first call,
+// then cached). Defaults to gateway.
+net_link_mode_t net_link_mode_get(void);
+
+// Persist the role. Takes effect after a reboot (the transport is chosen at
+// boot, and the C6 must be switched to match).
+bool net_link_mode_set(net_link_mode_t m);
+
+// USB-serial console command handler: "mode gateway" | "mode sniffer" | "mode"
+// (query). Wired into the deck's Serial REPL in core_main.cpp.
+void net_link_serial_exec_line(const String &line);

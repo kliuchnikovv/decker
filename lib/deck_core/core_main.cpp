@@ -31,6 +31,7 @@ static void serial_poll()
         wifi_serial_exec_line(line);
         app_serial_exec(line);
         ssh_serial_exec_line(line);
+        net_link_serial_exec_line(line);
         line = "";
       }
       continue;

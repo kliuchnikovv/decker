@@ -11,7 +11,7 @@ extern "C" {
 
 typedef enum {
     C6_MODE_GATEWAY = 0,  // WiFi STA + eppp PPP server + NAPT (+ MicroLink)
-    C6_MODE_SNIFFER = 1,  // 802.15.4 sniffer (image not unified yet — spec §8)
+    C6_MODE_SNIFFER = 1,  // 802.15.4 promiscuous RX -> UART to the deck
 } c6_mode_t;
 
 // Read the persisted mode from NVS namespace "c6cfg", key "mode" (u8).

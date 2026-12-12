@@ -20,6 +20,7 @@
 #include "driver/spi_common.h"
 #include "eppp_link.h"
 #include "c6_mode.h"
+#include "c6_sniffer.h"
 #include "c6_wifi.h"
 #include "c6_control.h"
 #include "c6_vpn.h"
@@ -63,6 +64,42 @@ static int cmd_wifi(int argc, char **argv)
     return 0;
 }
 
+// "mode gateway|sniffer" — switch the C6's role. The flag is persisted to NVS
+// and the chip reboots into the new role.
+//
+// This command is the ONLY way to enter sniffer mode from the field: the
+// control channel that also carries "mode" rides on the eppp/PPP link, and
+// eppp does not exist in sniffer mode. The USB console (USB-Serial-JTAG) is
+// therefore always available, in both roles.
+//
+// Order matters when switching to sniffer: switch the C6 FIRST, then the deck
+// (its "mode" command lives on the deck's own USB console). See
+// docs/superpowers/plans/2026-12-12-decker-c6-dual-role-sniffer-gateway.md.
+static int cmd_mode(int argc, char **argv)
+{
+    if (argc != 2) {
+        printf("usage: mode gateway|sniffer\n");
+        printf("current: %s\n", c6_mode_get() == C6_MODE_SNIFFER ? "sniffer" : "gateway");
+        return 1;
+    }
+    c6_mode_t target;
+    if (strcmp(argv[1], "gateway") == 0)      target = C6_MODE_GATEWAY;
+    else if (strcmp(argv[1], "sniffer") == 0) target = C6_MODE_SNIFFER;
+    else {
+        printf("unknown role '%s' (use gateway|sniffer)\n", argv[1]);
+        return 1;
+    }
+    if (c6_mode_set(target) != ESP_OK) {
+        printf("failed to persist mode\n");
+        return 1;
+    }
+    printf("mode -> %s; rebooting in 1s\n", argv[1]);
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_restart();
+    return 0;
+}
+
 static void console_start(void)
 {
     esp_console_repl_t *repl = NULL;
@@ -71,12 +108,16 @@ static void console_start(void)
     const esp_console_cmd_t cmd = {
         .command = "wifi", .help = "wifi add/forget/list/show", .func = &cmd_wifi,
     };
+    const esp_console_cmd_t cmd_mode_c = {
+        .command = "mode", .help = "mode gateway|sniffer", .func = &cmd_mode,
+    };
     esp_console_dev_usb_serial_jtag_config_t dev = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
     if (esp_console_new_repl_usb_serial_jtag(&dev, &rc, &repl) != ESP_OK) {
         ESP_LOGW(TAG, "console init failed (non-fatal)");
         return;
     }
     esp_console_cmd_register(&cmd);
+    esp_console_cmd_register(&cmd_mode_c);
     esp_console_start_repl(repl);
 }
 
@@ -90,7 +131,7 @@ static void gateway_run(void)
 
     c6_wifi_start();   // NVS-backed autoconnect, non-blocking
     c6_led_start();    // WS2812 status LED; reflects WiFi/VPN even before PPP is up
-    console_start();   // bootstrap provisioning command
+    // The USB console is started in app_main (both roles need it).
 
     // Bring the Tailscale tunnel up over WiFi. Started BEFORE eppp_listen
     // (which blocks until the S3 PPP client connects) because the tunnel runs
@@ -132,16 +173,18 @@ void app_main(void)
     ESP_ERROR_CHECK(nvs_flash_init());
 
     c6_mode_t mode = c6_mode_get();
+    // The USB console is started in BOTH roles: "mode gateway|sniffer" is the
+    // only way back from sniffer mode (the control channel rides on eppp, and
+    // eppp does not exist in sniffer mode).
+    console_start();
     switch (mode) {
     case C6_MODE_GATEWAY:
         ESP_LOGI(TAG, "mode=gateway");
         gateway_run();   // never returns in normal operation
         break;
     case C6_MODE_SNIFFER:
-        // Sniffer image not unified into this firmware yet (spec §8 open item).
-        // Idle with a clear message rather than esp_restart() — the mode flag
-        // persists, so a restart here would bootloop.
-        ESP_LOGW(TAG, "mode=sniffer requested but sniffer image is not unified yet; idling");
+        ESP_LOGI(TAG, "mode=sniffer");
+        c6_sniffer_run();   // never returns in normal operation
         break;
     }
 
