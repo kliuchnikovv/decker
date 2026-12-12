@@ -100,6 +100,15 @@ static int cmd_mode(int argc, char **argv)
     return 0;
 }
 
+// "ch" — the 802.15.4 channel, and how to change it. The BOOT button hops
+// one channel at a time; this command does the same thing from the console
+// (and can jump straight to a channel). Only meaningful in sniffer mode —
+// in gateway mode the C6's radio is WiFi.
+static int cmd_ch_c(int argc, char **argv)
+{
+    return c6_sniffer_channel_cmd(argc, argv);
+}
+
 static void console_start(void)
 {
     esp_console_repl_t *repl = NULL;
@@ -111,6 +120,9 @@ static void console_start(void)
     const esp_console_cmd_t cmd_mode_c = {
         .command = "mode", .help = "mode gateway|sniffer", .func = &cmd_mode,
     };
+    const esp_console_cmd_t cmd_ch = {
+        .command = "ch", .help = "ch | ch <11..26> | ch + | ch -", .func = &cmd_ch_c,
+    };
     esp_console_dev_usb_serial_jtag_config_t dev = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
     if (esp_console_new_repl_usb_serial_jtag(&dev, &rc, &repl) != ESP_OK) {
         ESP_LOGW(TAG, "console init failed (non-fatal)");
@@ -118,6 +130,7 @@ static void console_start(void)
     }
     esp_console_cmd_register(&cmd);
     esp_console_cmd_register(&cmd_mode_c);
+    esp_console_cmd_register(&cmd_ch);
     esp_console_start_repl(repl);
 }
 

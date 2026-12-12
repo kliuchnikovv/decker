@@ -115,15 +115,61 @@ static void boot_btn_init(void) {
   gpio_config(&io);
 }
 
+// Switch the radio to another channel and RE-ARM reception.
+//
+// esp_ieee802154_set_channel() only moves the radio; it does not re-arm the
+// receiver. On the C6 the pending RX is bound to the old channel, so after a
+// change the promiscuous RX silently stops delivering frames -- the summary
+// line keeps reporting the new channel, but no F,... lines arrive anymore.
+// Re-arming with esp_ieee802154_receive() restores reception.
+//
+// Verified on hardware: without the re-arm, hopping ch20 -> ch21 -> ch20
+// left the radio deaf (frames stayed at 4); with it, frames resume at once.
+static void switch_channel(int ch) {
+  esp_ieee802154_set_channel(ch);
+  esp_ieee802154_receive();     // re-arm: the pending RX was on the old channel
+  char h[32];
+  snprintf(h, sizeof(h), "# channel hop -> %d\n", ch);
+  uart_line(h);
+  ESP_LOGI(TAG, "channel -> %d (re-armed)", ch);
+}
+
 // Advance to the next 802.15.4 channel (11..26, wrapping) and tell the deck.
 static void hop_channel(void) {
   int ch = esp_ieee802154_get_channel() + 1;
   if (ch > CH_MAX) ch = CH_MIN;
-  esp_ieee802154_set_channel(ch);
-  char h[32];
-  snprintf(h, sizeof(h), "# channel hop -> %d\n", ch);
-  uart_line(h);
-  ESP_LOGI(TAG, "channel hop -> %d", ch);
+  switch_channel(ch);
+}
+
+// Jump straight to a given channel (console command; the BOOT button hops
+// one step at a time).
+static void set_channel(int ch) {
+  if (ch < CH_MIN || ch > CH_MAX) {
+    ESP_LOGW(TAG, "channel %d out of range (%d..%d)", ch, CH_MIN, CH_MAX);
+    return;
+  }
+  switch_channel(ch);
+}
+
+// "ch" -> print the current channel; "ch <n>" -> jump to channel n;
+// "ch +" / "ch -" -> step one channel.
+int c6_sniffer_channel_cmd(int argc, char **argv) {
+  int cur = esp_ieee802154_get_channel();
+  if (argc == 1) {
+    printf("channel %d\n", cur);
+    return 0;
+  }
+  const char *a = argv[1];
+  if (strcmp(a, "+") == 0) { hop_channel(); return 0; }
+  if (strcmp(a, "-") == 0) {
+    int ch = cur - 1; if (ch < CH_MIN) ch = CH_MAX;
+    set_channel(ch);
+    return 0;
+  }
+  int ch = atoi(a);
+  if (ch == 0) { printf("usage: ch | ch <11..26> | ch + | ch -\n"); return 1; }
+  set_channel(ch);
+  return 0;
 }
 
 // ---------------------------------------------------------------------------

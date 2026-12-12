@@ -46,6 +46,12 @@ extern "C" {
 // Never returns in normal operation (runs until reboot).
 void c6_sniffer_run(void);
 
+// Console command "ch": with no argument prints the current channel,
+// "ch <11..26>" jumps to that channel, "ch +" / "ch -" step one channel.
+// Every change also emits the "# channel hop -> N" line to the deck, exactly
+// like a BOOT-button press.
+int c6_sniffer_channel_cmd(int argc, char **argv);
+
 #ifdef __cplusplus
 }
 #endif
