@@ -10,6 +10,7 @@
 #include <stdio.h>
 
 #include "driver/uart.h"
+#include "driver/gpio.h"
 #include "esp_ieee802154.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -42,6 +43,16 @@ static const char *TAG = "c6-sniff";
 // The user's Zigbee network. A channel scan on the real hardware found it
 // here; ch15 was empty.
 #define SNIFF_CHANNEL 20
+
+// BOOT button on the C6 devkit (GPIO9, active-low). Pressing it hops to the
+// next 802.15.4 channel and reports the new channel to the deck with a "#"
+// line, which the deck's Status screen shows.
+//
+// GPIO9 is a strapping pin, but it is only meaningful at reset; as a runtime
+// input it reads the button normally.
+#define BOOT_BTN_GPIO  9
+#define CH_MIN         11
+#define CH_MAX         26
 
 typedef enum {
   FRAME_BEACON = 0,
@@ -92,6 +103,27 @@ static void uart_init(void) {
 
 static void uart_line(const char *s) {
   uart_write_bytes(SNIFF_UART_PORT, s, strlen(s));
+}
+
+// BOOT button input: active-low with the on-board pull-up.
+static void boot_btn_init(void) {
+  gpio_config_t io = {
+      .pin_bit_mask = 1ULL << BOOT_BTN_GPIO,
+      .mode = GPIO_MODE_INPUT,
+      .pull_up_en = GPIO_PULLUP_ENABLE,
+  };
+  gpio_config(&io);
+}
+
+// Advance to the next 802.15.4 channel (11..26, wrapping) and tell the deck.
+static void hop_channel(void) {
+  int ch = esp_ieee802154_get_channel() + 1;
+  if (ch > CH_MAX) ch = CH_MIN;
+  esp_ieee802154_set_channel(ch);
+  char h[32];
+  snprintf(h, sizeof(h), "# channel hop -> %d\n", ch);
+  uart_line(h);
+  ESP_LOGI(TAG, "channel hop -> %d", ch);
 }
 
 // ---------------------------------------------------------------------------
@@ -182,6 +214,7 @@ static void emit_frame_line(const frame_msg_t *m) {
 
 void c6_sniffer_run(void) {
   uart_init();
+  boot_btn_init();
 
   s_frame_queue = xQueueCreate(16, sizeof(frame_msg_t));
 
@@ -195,11 +228,20 @@ void c6_sniffer_run(void) {
            SNIFF_CHANNEL, SNIFF_UART_TX_PIN, SNIFF_UART_RX_PIN);
 
   TickType_t last_summary = xTaskGetTickCount();
+  int prev_btn = 1;             // idle level (active-low)
   while (1) {
     frame_msg_t msg;
     if (xQueueReceive(s_frame_queue, &msg, pdMS_TO_TICKS(50)) == pdTRUE) {
       emit_frame_line(&msg);
     }
+
+    // BOOT button: hop to the next channel on a press edge. Polled every loop
+    // (~50 ms), which is plenty for a manual press.
+    int cur_btn = gpio_get_level(BOOT_BTN_GPIO);
+    if (prev_btn == 1 && cur_btn == 0) {
+      hop_channel();
+    }
+    prev_btn = cur_btn;
 
     TickType_t now = xTaskGetTickCount();
     if ((now - last_summary) >= pdMS_TO_TICKS(1000)) {
