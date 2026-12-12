@@ -1426,7 +1426,7 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>" && cd -
 
 ---
 
-## Task 10: S3 Live log + pause/scroll (hardware, spec step 5)
+## Task 10: S3 Live log + pause/scroll (hardware, spec step 5) — ✅ DONE 2026-12-12
 
 Поток последних кадров, пауза, скролл.
 
@@ -1436,14 +1436,14 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>" && cd -
 **Interfaces:**
 - Consumes: `Model::log_count/log_at`, `g_paused` (Task 4), `deck::K_UP/DOWN`.
 
-- [ ] **Step 1: Состояние скролла лога**
+- [x] **Step 1: Состояние скролла лога**
 
 Добавить к статикам:
 ```cpp
 static int g_log_off = 0;   // 0 = прилипнуть к новейшим; >0 = прокрутка вверх
 ```
 
-- [ ] **Step 2: Клавиши Live (скролл; пауза уже в Task 4 через space)**
+- [x] **Step 2: Клавиши Live (скролл; пауза уже в Task 4 через space)**
 
 В `sniffer_key`, добавить ветку до общего `switch`:
 ```cpp
@@ -1454,7 +1454,7 @@ static int g_log_off = 0;   // 0 = прилипнуть к новейшим; >0 
   }
 ```
 
-- [ ] **Step 3: Рендер live-лога**
+- [x] **Step 3: Рендер live-лога**
 
 Добавить функцию:
 ```cpp
@@ -1492,7 +1492,7 @@ static void render_live() {
 > Пауза (`g_paused`, Task 4) останавливает пометку `g_dirty` на кадрах, но
 > `pump_serial` продолжает набивать модель — по снятию паузы лог актуален.
 
-- [ ] **Step 4: Диспетч**
+- [x] **Step 4: Диспетч**
 
 ```cpp
     case Screen::Live: render_live(); break;
@@ -1514,7 +1514,7 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>" && cd -
 
 ---
 
-## Task 11: C6 channel hop (BOOT) + S3 Status screen (hardware, spec step 6)
+## Task 11: C6 channel hop (BOOT) + S3 Status screen (hardware, spec step 6) — ✅ DONE 2026-12-12
 
 Смена канала кнопкой BOOT на C6 с логом `#`; экран Status на S3.
 
@@ -1525,7 +1525,7 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>" && cd -
 **Interfaces:**
 - Consumes: статус-буфер `g_status` (Task 4), `g_last_rx_ms` (Task 4).
 
-- [ ] **Step 1: C6 — опрос BOOT (GPIO9) и hop 11..26**
+- [x] **Step 1: C6 — опрос BOOT (GPIO9) и hop 11..26**
 
 В `main.c` добавить в начало `app_main` (после `uart_init`):
 ```c
@@ -1554,7 +1554,7 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>" && cd -
 > достаточно. (BOOT=GPIO9 — strapping, но как runtime-кнопка читается
 > нормально после старта.)
 
-- [ ] **Step 2: S3 — рендер Status**
+- [x] **Step 2: S3 — рендер Status**
 
 В `app_sniffer.cpp` добавить функцию:
 ```cpp
@@ -1582,7 +1582,7 @@ static void render_status() {
 }
 ```
 
-- [ ] **Step 3: Диспетч**
+- [x] **Step 3: Диспетч**
 
 ```cpp
     case Screen::Status: render_status(); break;
