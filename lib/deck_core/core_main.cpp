@@ -11,6 +11,7 @@
 
 // USB-serial app control (defined at the bottom of this file).
 static void app_serial_exec(const String &line);
+static void reboot_serial_exec(const String &line);
 void ts_serial_exec_line(const String &line);
 void wifi_serial_exec_line(const String &line);
 void ssh_serial_exec_line(const String &line);
@@ -32,6 +33,7 @@ static void serial_poll()
         app_serial_exec(line);
         ssh_serial_exec_line(line);
         net_link_serial_exec_line(line);
+        reboot_serial_exec(line);
         line = "";
       }
       continue;
@@ -337,4 +339,16 @@ static void app_serial_exec(const String &line)
   deck_app_list()[current_app]->enter();
   Serial.printf("[app] launched %s\r\n", deck_app_list()[current_app]->name);
   dirty = true;
+}
+
+// "reboot" — restart the deck. The C6's role flag (mode sniffer|gateway) is
+// only read at boot, so switching roles needs a restart on both boards; this
+// saves reflashing the S3 just to pick the new transport up.
+static void reboot_serial_exec(const String &line)
+{
+  if (line != "reboot") return;
+  Serial.printf("[reboot] restarting\r\n");
+  Serial.flush();
+  delay(100);
+  ESP.restart();
 }
