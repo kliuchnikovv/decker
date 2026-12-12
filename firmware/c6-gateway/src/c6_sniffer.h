@@ -5,11 +5,14 @@
 // firmware, so one C6 image serves both roles and the role is chosen by the
 // NVS flag in c6_mode.c.
 //
-// WIRING — the same soldered wires as the gateway's eppp SPI link:
+// WIRING — the same soldered wires as the gateway's eppp SPI link. The solder
+// fixes the DIRECTION of each wire, not its function, so the UART roles are
+// the mirror image of the SPI roles on the same two pads:
 //
-//   S3 GPIO43 (U0TXD) ---> C6 GPIO20 (RX)
-//   S3 GPIO44 (U0RXD) <--- C6 GPIO19 (TX)
-//   GND                  ---  GND
+//   wire S3_43 <-> C6_19 : SPI carried S3->C6 (MOSI) -> UART: S3 TX -> C6 RX
+//   wire S3_44 <-> C6_20 : SPI carried C6->S3 (MISO) -> UART: C6 TX -> S3 RX
+//
+// So: S3 GPIO43 = TX, S3 GPIO44 = RX; C6 GPIO19 = RX, C6 GPIO20 = TX.
 //
 // In gateway mode those same pads carry SPI (C6 GPIO19 = MOSI, GPIO20 = MISO);
 // in sniffer mode they carry UART. The roles are mutually exclusive — the C6

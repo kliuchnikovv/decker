@@ -21,10 +21,22 @@
 static const char *TAG = "c6-sniff";
 
 // UART to the deck. These pads are the SAME wires the gateway's eppp SPI
-// link uses (C6 GPIO19 = SPI MOSI / UART TX, GPIO20 = SPI MISO / UART RX).
+// link uses, and the solder fixes the DIRECTION of each wire, not its
+// function:
+//
+//   wire S3_43 <-> C6_19 : in SPI this carried S3->C6 (MOSI, S3 = master)
+//   wire S3_44 <-> C6_20 : in SPI this carried C6->S3 (MISO, C6 = slave)
+//
+// So for UART the same two wires mean:
+//   S3_43 = TX -> C6_19 = RX
+//   C6_20 = TX -> S3_44 = RX
+//
+// i.e. on the C6: TX = GPIO20, RX = GPIO19. Getting this backwards still
+// "works" in the sense that bytes arrive, but every one of them is garbage:
+// both ends drive the same wire in the same direction.
 #define SNIFF_UART_PORT   UART_NUM_1
-#define SNIFF_UART_TX_PIN 19   // -> S3 GPIO44 (RX)
-#define SNIFF_UART_RX_PIN 20   // <- S3 GPIO43 (TX)
+#define SNIFF_UART_TX_PIN 20   // -> S3 GPIO44 (RX)   [wire was SPI MISO: C6->S3]
+#define SNIFF_UART_RX_PIN 19   // <- S3 GPIO43 (TX)   [wire was SPI MOSI: S3->C6]
 #define SNIFF_BAUD        115200
 
 // The user's Zigbee network. A channel scan on the real hardware found it

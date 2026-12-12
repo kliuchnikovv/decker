@@ -41,9 +41,12 @@
 #define LINK_INTR        3
 
 // Sniffer-role UART on the SAME two pads (gateway mode: SPI MOSI/MISO).
-// The C6 side uses GPIO19 (TX) / GPIO20 (RX) for the same pair.
-#define LINK_SNIFF_RX   44   // U0RXD pad <- C6 GPIO19 (TX)
-#define LINK_SNIFF_TX   43   // U0TXD pad -> C6 GPIO20 (RX)
+// The solder fixes each wire's DIRECTION, so the UART roles are the mirror of
+// the SPI roles on the same pair:
+//   wire S3_43 <-> C6_19 : SPI was S3->C6 (MOSI) -> UART: S3 TX -> C6 RX
+//   wire S3_44 <-> C6_20 : SPI was C6->S3 (MISO) -> UART: C6 TX -> S3 RX
+#define LINK_SNIFF_RX   44   // U0RXD pad <- C6 GPIO20 (TX)
+#define LINK_SNIFF_TX   43   // U0TXD pad -> C6 GPIO19 (RX)
 #define LINK_FREQ_HZ    (5 * 1000 * 1000)    // 5MHz: 10MHz was marginal on the
                                              // provisional wiring (slow/failing
                                              // control RPCs); must match C6 slave.
@@ -175,8 +178,11 @@ bool net_link_start(void)
   // frames. The app-sniffer app re-uses this port (Serial1.begin is idempotent
   // for the same pins) and drains it in its render loop.
   if (s_mode == NET_LINK_MODE_SNIFFER) {
-    Serial1.begin(115200, SERIAL_8N1, LINK_SNIFF_RX, LINK_SNIFF_TX);
+    // Buffer size must be set BEFORE begin() — Arduino refuses to resize a
+    // running port ("RX Buffer can't be resized when Serial is already
+    // running"). The default 256 B is ~22 ms at 115200.
     Serial1.setRxBufferSize(4096);
+    Serial1.begin(115200, SERIAL_8N1, LINK_SNIFF_RX, LINK_SNIFF_TX);
     ESP_LOGW(TAG, "role=sniffer: GPIO44/43 = UART (RX/TX); no eppp");
     s_running = true;                   // nothing else to start; keep idempotency
     return true;
