@@ -274,16 +274,28 @@ void ST7305_U8g2::rawFlush(const uint8_t *packed, int x_off, int y_off, int mapp
   if (row_start_px < 0) row_start_px = 0;
   if (row_end_px   > RAW_H - 1) row_end_px   = RAW_H - 1;
 
-  // The column window, in the controller's units, counted from the RIGHT edge.
+  // The column window, in the controller's units.
   //
-  // u8g2's own driver (u8x8_d_st7305_custom) expresses the window as
-  // 0x3C - unit, where the unit index counts from the left in 12px units and
-  // 0x3C = 60. Using the SAME arithmetic is the point: the raw path then
-  // lands the image where the u8g2 path does -- which is the one thing that
-  // has visibly worked on this panel.
+  // u8g2's own driver (u8x8_d_st7305_custom) expresses it as
+  //
+  //     addr_start = 0x12 + first_col / 12
+  //     addr_end   = 0x12 + last_col  / 12
+  //     bounds     = { 0x3C - addr_end, 0x3C - addr_start }
+  //
+  // i.e. the column addresses run INVERTED from the right (address 0x3C is
+  // column 0) and there is a fixed 0x12 offset. Using the SAME arithmetic is
+  // the whole point: the raw path then lands the image exactly where the u8g2
+  // path does, and the u8g2 path is the one that has visibly worked on this
+  // panel for every other app.
+  //
+  // The reference Doom port on the same board uses {0x01, 0x2A} instead --
+  // it rotates the data itself, so its column 0 is a different physical
+  // column. Copying that number here would land the image 17 column units
+  // (204 pixels) away from where u8g2 puts it.
   const int LAST_UNIT = 0x3C;    // 60
-  int unit_first = col_start_px / COL_UNITS;
-  int unit_last  = col_end_px   / COL_UNITS;
+  const int COL_BASE  = 0x12;
+  int unit_first = COL_BASE + col_start_px / COL_UNITS;
+  int unit_last  = COL_BASE + col_end_px   / COL_UNITS;
   uint8_t col_bounds[2] = {
     (uint8_t)(LAST_UNIT - unit_last),
     (uint8_t)(LAST_UNIT - unit_first),
