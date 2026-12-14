@@ -18,27 +18,37 @@ WAD="${WAD:-$ROOT/tools/doom1.wad}"
 
 # The 'wad' partition: offset 0xAF0000, size 0x500000 (see huge_app.csv).
 WAD_OFFSET=0xAF0000
+WAD_SIZE=$((0x500000))
 
 if [ ! -f "$WAD" ]; then
   echo "flash-doom: WAD not found: $WAD" >&2
   echo "  set WAD=/path/to/doom1.wad" >&2
+  echo "  the shareware DOOM1.WAD is freely available from id Software's" >&2
+  echo "  own distribution channels; no WAD is shipped with this repo." >&2
   exit 1
 fi
 
 SIZE=$(wc -c < "$WAD" | tr -d ' ')
-if [ "$SIZE" -gt $((0x500000)) ]; then
-  echo "flash-doom: WAD is $SIZE bytes, the partition holds $((0x500000))" >&2
+if [ "$SIZE" -gt "$WAD_SIZE" ]; then
+  echo "flash-doom: WAD is $SIZE bytes, the partition holds $WAD_SIZE" >&2
   exit 1
 fi
 
-echo "flash-doom: flashing firmware + WAD ($SIZE bytes) to $PORT"
+# The partition table has to be in place BEFORE the WAD lands at its offset,
+# so it goes in first. The app image carries the table, but on a board that
+# has never been flashed the table may not exist yet -- and a WAD written to
+# 0xAF0000 with no table there is invisible to the firmware.
+echo "flash-doom: flashing the partition table and the app"
 cd "$ROOT"
 pio run -e rlcd-deck -t upload --upload-port "$PORT"
 
-# The partition table has to be in place before the WAD lands at its offset,
-# so it goes in first if the board is new.
-pio run -e rlcd-deck -t uploadfs --upload-port "$PORT" || true
-
-esptool.py --chip esp32s3 --port "$PORT" --baud 460800 write_flash "$WAD_OFFSET" "$WAD"
+echo "flash-doom: flashing the WAD ($SIZE bytes) to 0x$(printf '%X' "$WAD_OFFSET")"
+esptool.py --chip esp32s3 --port "$PORT" --baud 460800 \
+  write_flash "$WAD_OFFSET" "$WAD"
 
 echo "flash-doom: done"
+echo
+echo "Now launch Doom from the launcher. The console log over USB will show:"
+echo "  [doom] starting the game task"
+echo "  [doom] framebuffer 320x200 indexed, panel 15000 bytes"
+echo "  WAD partition mapped: ... bytes (zero-copy lumps)"
