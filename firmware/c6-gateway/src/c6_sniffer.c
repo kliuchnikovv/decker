@@ -18,6 +18,7 @@
 #include "esp_log.h"
 
 #include "c6_sniffer.h"
+#include "c6_mode.h"
 
 static const char *TAG = "c6-sniff";
 
@@ -69,6 +70,18 @@ typedef struct {
   uint16_t src;
   bool dst_valid;
   uint16_t dst;
+  bool pan_valid;
+  uint16_t pan;
+  bool ext_valid;
+  uint8_t ext[8];       // big-endian IEEE 64-bit src address
+  uint8_t len;
+  uint8_t seq;
+  uint8_t cmd_id;       // 802.15.4 MAC command ID when type == FRAME_CMD && !sec
+  bool sec;
+  bool nwk_src_valid;
+  uint16_t nwk_src;
+  bool cap_valid;
+  uint8_t cap;
   int8_t rssi;
   uint8_t lqi;
 } frame_msg_t;
@@ -200,28 +213,81 @@ void IRAM_ATTR esp_ieee802154_receive_done(uint8_t *data,
   uint16_t fcf = (len >= 2) ? (p[0] | (p[1] << 8)) : 0;
 
   frame_msg_t msg;
+  memset(&msg, 0, sizeof(msg));
   msg.channel = info->channel;
   msg.rssi = info->rssi;
   msg.lqi = info->lqi;
   msg.type = (frame_type_t)(fcf & 0x7);
-  msg.src_valid = false;
-  msg.dst_valid = false;
-  msg.src = 0;
-  msg.dst = 0;
+  msg.len = (len > 255) ? 255 : (uint8_t)len;
+  msg.seq = (len >= 3) ? p[2] : 0;
+  msg.sec = ((fcf >> 3) & 0x1) != 0;
 
-  // Short-address extraction: only for the typical short/short case.
-  // Otherwise the addresses stay invalid and print as '?'. Full addressing
-  // parsing (extended, PAN not compressed, ...) is Wireshark's job.
+  // Full 802.15.4 MAC addressing extraction (short/ext + PAN ID + MAC cmd).
+  bool pan_comp = ((fcf >> 6) & 0x1) != 0;
   uint8_t dmode = (fcf >> 10) & 0x3;  // dest addr mode
   uint8_t smode = (fcf >> 14) & 0x3;  // src addr mode
   int off = 3;                        // FCF(2) + seq(1)
-  if (dmode == 2 && len >= off + 4) {  // dst PAN(2)+short(2)
+  if (dmode == 2 && len >= off + 4) {
+    msg.pan = p[off] | (p[off + 1] << 8);
+    msg.pan_valid = true;
     msg.dst = p[off + 2] | (p[off + 3] << 8);
     msg.dst_valid = true;
     off += 4;
-    if (smode == 2 && len >= off + 2) {  // src short (PAN compressed)
+  } else if (dmode == 3 && len >= off + 10) {
+    msg.pan = p[off] | (p[off + 1] << 8);
+    msg.pan_valid = true;
+    off += 10;
+  }
+
+  if (smode != 0) {
+    if (!(pan_comp && dmode != 0)) {
+      if (len >= off + 2) {
+        if (!msg.pan_valid) {
+          msg.pan = p[off] | (p[off + 1] << 8);
+          msg.pan_valid = true;
+        }
+        off += 2;
+      } else {
+        smode = 0;
+      }
+    }
+    if (smode == 2 && len >= off + 2) {
       msg.src = p[off] | (p[off + 1] << 8);
       msg.src_valid = true;
+      off += 2;
+    } else if (smode == 3 && len >= off + 8) {
+      // 802.15.4 transmits 64-bit extended address LSB-first; store MSB-first.
+      for (int i = 0; i < 8; i++) {
+        msg.ext[i] = p[off + 7 - i];
+      }
+      msg.ext_valid = true;
+      off += 8;
+    }
+  }
+
+  if (msg.type == FRAME_CMD && !msg.sec && len > off) {
+    msg.cmd_id = p[off];
+    if (msg.cmd_id == 0x01 && len > off + 1) {  // Association Request
+      msg.cap = p[off + 1];
+      msg.cap_valid = true;
+    }
+  } else if (msg.type == FRAME_DATA && !msg.sec && len >= off + 8) {
+    // Zigbee NWK header is unencrypted even when NWK payload is secured.
+    uint16_t nwk_fcf = p[off] | (p[off + 1] << 8);
+    uint8_t nwk_type = nwk_fcf & 0x3;
+    uint8_t nwk_ver = (nwk_fcf >> 2) & 0xF;
+    if ((nwk_type == 0 || nwk_type == 1) && nwk_ver == 2) {
+      msg.nwk_src = p[off + 4] | (p[off + 5] << 8);
+      msg.nwk_src_valid = true;
+      bool dst_ieee = ((nwk_fcf >> 11) & 0x1) != 0;
+      bool src_ieee = ((nwk_fcf >> 12) & 0x1) != 0;
+      int eoff = off + 8 + (dst_ieee ? 8 : 0);
+      if (src_ieee && !msg.ext_valid && len >= eoff + 8) {
+        for (int i = 0; i < 8; i++) {
+          msg.ext[i] = p[eoff + 7 - i];
+        }
+        msg.ext_valid = true;
+      }
     }
   }
 
@@ -239,8 +305,23 @@ void IRAM_ATTR esp_ieee802154_receive_done(uint8_t *data,
   }
 }
 
+static const char *cmd_subtype_str(uint8_t id) {
+  switch (id) {
+    case 0x01: return "ASSOC_RQ";
+    case 0x02: return "ASSOC_RS";
+    case 0x03: return "DISASSOC";
+    case 0x04: return "DATA_RQ";
+    case 0x05: return "PAN_CONF";
+    case 0x06: return "ORPHAN";
+    case 0x07: return "BCN_REQ";
+    case 0x08: return "COORD_RA";
+    case 0x09: return "GTS_REQ";
+    default:   return "-";
+  }
+}
+
 static void emit_frame_line(const frame_msg_t *m) {
-  char src[8], dst[8];
+  char src[8], dst[8], pan[8], ext[18];
   if (m->src_valid) {
     snprintf(src, sizeof(src), "0x%04x", m->src);
   } else {
@@ -251,16 +332,100 @@ static void emit_frame_line(const frame_msg_t *m) {
   } else {
     snprintf(dst, sizeof(dst), "?");
   }
+  if (m->pan_valid) {
+    snprintf(pan, sizeof(pan), "0x%04x", m->pan);
+  } else {
+    snprintf(pan, sizeof(pan), "?");
+  }
+  if (m->ext_valid) {
+    snprintf(ext, sizeof(ext), "%02x%02x%02x%02x%02x%02x%02x%02x",
+             m->ext[0], m->ext[1], m->ext[2], m->ext[3],
+             m->ext[4], m->ext[5], m->ext[6], m->ext[7]);
+  } else {
+    snprintf(ext, sizeof(ext), "?");
+  }
 
-  char line[64];
-  snprintf(line, sizeof(line), "F,%d,%s,%s,%s,%d,%u\n",
-           m->channel, frame_type_str(m->type), src, dst, m->rssi, m->lqi);
+  const char *sub = (m->type == FRAME_CMD && !m->sec)
+                        ? cmd_subtype_str(m->cmd_id)
+                        : (m->sec ? "SEC" : "-");
+
+  char nwk_src[8], cap_str[6];
+  if (m->nwk_src_valid) {
+    snprintf(nwk_src, sizeof(nwk_src), "0x%04x", m->nwk_src);
+  } else {
+    snprintf(nwk_src, sizeof(nwk_src), "?");
+  }
+  if (m->cap_valid) {
+    cap_str[0] = (m->cap & 0x02) ? 'F' : 'R';
+    cap_str[1] = (m->cap & 0x04) ? 'M' : 'B';
+    cap_str[2] = (m->cap & 0x08) ? 'I' : 'S';
+    cap_str[3] = 0;
+  } else {
+    snprintf(cap_str, sizeof(cap_str), "-");
+  }
+
+  char line[128];
+  snprintf(line, sizeof(line), "F,%d,%s,%s,%s,%d,%u,%s,%u,%u,%s,%s,%s,%s\n",
+           m->channel, frame_type_str(m->type), src, dst, m->rssi, m->lqi,
+           pan, (unsigned)m->len, (unsigned)m->seq, sub, ext, nwk_src, cap_str);
   uart_line(line);
+}
+
+// ---------------------------------------------------------------------------
+// Role command from the deck.
+//
+// The UART link is bidirectional: the deck's TX is GPIO43, which is the C6's
+// GPIO19 = UART RX. So in sniffer role the deck can still talk to the C6 --
+// which matters because the control channel (the other way round) does NOT
+// exist here: it rides on the eppp/PPP link, and in sniffer role there is no
+// PPP server.
+//
+// The deck sends "# role=gateway" to bring the C6 back to being a network
+// gateway. The C6 persists the flag and reboots into that role.
+// ---------------------------------------------------------------------------
+static void poll_role_command(void)
+{
+  static char line[48];
+  static int len = 0;
+
+  size_t buffered = 0;
+  uart_get_buffered_data_len(SNIFF_UART_PORT, &buffered);
+  while (buffered > 0) {
+    uint8_t c = 0;
+    int n = uart_read_bytes(SNIFF_UART_PORT, &c, 1, 0);
+    if (n != 1) break;
+    ESP_LOGW(TAG, "UART rx byte 0x%02x", c);
+    if (buffered > 0) buffered--;
+    if (c == '\n' || c == '\r') {
+      if (len > 0) {
+        line[len] = 0;
+        ESP_LOGW(TAG, "UART command from the deck: '%s'", line);
+        if (strncmp(line, "# role=", 7) == 0) {
+          if (strcmp(line + 7, "gateway") == 0) {
+            ESP_LOGW(TAG, "deck asked for the gateway role; rebooting");
+            uart_line("# switching to gateway\n");
+            vTaskDelay(pdMS_TO_TICKS(100));
+            c6_mode_set(C6_MODE_GATEWAY);
+            esp_restart();
+          } else if (strcmp(line + 7, "sniffer") == 0) {
+            ESP_LOGW(TAG, "deck confirmed the sniffer role");
+            uart_line("# role=sniffer\n");
+          }
+        }
+        len = 0;
+      }
+    } else if (len < (int)sizeof(line) - 1) {
+      line[len++] = (char)c;
+    } else {
+      len = 0;
+    }
+  }
 }
 
 void c6_sniffer_run(void) {
   uart_init();
   boot_btn_init();
+  vTaskDelay(pdMS_TO_TICKS(20));
 
   s_frame_queue = xQueueCreate(16, sizeof(frame_msg_t));
 
@@ -269,7 +434,7 @@ void c6_sniffer_run(void) {
   esp_ieee802154_set_promiscuous(true);
   esp_ieee802154_set_rx_when_idle(true);
   esp_ieee802154_receive();
-  uart_line("# sniffer started\n");
+  uart_line("\n# sniffer started\n");
   // Announce the role so the deck can tell "the C6 is in the other role"
   // from "the C6 is dead". The deck's role flag lives on the deck, the C6's
   // on the C6, and nothing synchronises them automatically (the control
@@ -280,6 +445,7 @@ void c6_sniffer_run(void) {
 
   TickType_t last_summary = xTaskGetTickCount();
   int prev_btn = 1;             // idle level (active-low)
+  int summary_count = 0;
   while (1) {
     frame_msg_t msg;
     if (xQueueReceive(s_frame_queue, &msg, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -294,6 +460,9 @@ void c6_sniffer_run(void) {
     }
     prev_btn = cur_btn;
 
+    // A role command from the deck ("# role=gateway" -> become a gateway).
+    poll_role_command();
+
     TickType_t now = xTaskGetTickCount();
     if ((now - last_summary) >= pdMS_TO_TICKS(1000)) {
       last_summary = now;
@@ -303,6 +472,9 @@ void c6_sniffer_run(void) {
       snprintf(s, sizeof(s), "S,%lu,0,%d\n",
                (unsigned long)g_total, esp_ieee802154_get_channel());
       uart_line(s);
+      if ((++summary_count % 2) == 0) {
+        uart_line("# role=sniffer\n");
+      }
     }
   }
 }

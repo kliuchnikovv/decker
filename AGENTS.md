@@ -93,7 +93,7 @@ Battery, **Screen**, Time zone, About.
   - **Font** — 5 моно-шрифтов (6x12 / 7x14 / profont15 / 9x15 / 10x20).
     Меняет terminal grid: пересчёт TERM_COLS/TERM_ROWS +
     `ssh_channel_change_pty_size` живой сессии. NVS.
-  - **Sleep** — таймауты light/deep sleep (шаг 30с). NVS.
+  - **Sleep** — таймаут light sleep (шаг 30с). NVS.
 - **Time zone** — 14 зон (UTC-8..UTC+9), NVS.
 - **About** — заглушка.
 
@@ -142,6 +142,30 @@ Battery, **Screen**, Time zone, About.
 ### Часы / RTC
 NTP через `configTime()` при загрузке, часовой пояс из NVS.
 Бортовой RTC PCF85063 пока не используется.
+
+### Режим сна (light sleep) и панель ST7305
+Вход: BOOT-кнопка (тап) или idle-таймаут (`pwr_light_s`).
+`enter_light_sleep()` в `core_main.cpp`:
+1. `sleep_anim_enter()` — анимация «засыпающего» котика (`catsleep.cpp`),
+   в GRAM панели остаётся лежащий кот.
+2. `deck_screen_sleep_prepare()` — панель переводится в **LPM** (`0x39`,
+   self-refresh 1 Гц вместо 32 Гц) и её SPI-пины **удерживаются** (hold).
+3. `esp_light_sleep_start()` — MCU засыпает, просыпается по BOOT.
+4. `deck_screen_sleep_resume()` → `reinit()` — полный ре-инит контроллера
+   (reset + init-серия), затем тема (`0x21`/`0x20`) переприменяется.
+5. `sleep_anim_wake()` — кот «вздрагивает», дальше UI перерисовывается.
+
+**Почему hold обязателен.** Light sleep на ESP32-S3 гасит TOP-домен
+(SPI + GPIO-матрица), и неудержанные пины проваливаются в sleep-состояние.
+Пад RST (GPIO41) уходит в LOW → ST7305 аппаратно сбрасывается → по даташиту
+после reset у него «display off» и пустой GRAM → **экран гаснет и больше не
+восстанавливается** (нужен полный re-init). `gpio_hold_en()` фиксирует
+уровень пада: для GPIO 0-21 это RTC-hold (`RTC_CNTL_PAD_HOLD_REG`),
+для 22-47 — цифровой (`RTC_CNTL_DIG_PAD_HOLD_REG`).
+
+**Важно:** `0x28` (display off) — это НЕ «сон»: он гасит картинку. LPM —
+это `0x39`, картинка остаётся. `u8g2_setPowerSave(1)` шлёт именно `0x28` —
+не использовать для сна.
 
 ---
 

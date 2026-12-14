@@ -7,6 +7,13 @@
 #include <Preferences.h>
 
 // ---- app interface ----
+enum class AppCategory : uint8_t {
+  Apps   = 0,
+  NetRF  = 1,
+  Games  = 2,
+  System = 3,
+};
+
 struct App {
   const char *name;
   const char *tagline;
@@ -20,6 +27,12 @@ struct App {
   // status bar) see a clean machine. nullptr = nothing to undo. Existing
   // apps may omit it (the trailing field defaults to nullptr).
   void (*exit)();
+  // Optional launcher category tab; existing apps default to Apps.
+  AppCategory category = AppCategory::Apps;
+  // Optional App Switcher hooks (Suspend/Resume in RAM/PSRAM). When null,
+  // suspended apps simply skip enter() on resume, preserving static state.
+  void (*suspend)() = nullptr;
+  void (*resume)()  = nullptr;
 };
 
 void deck_register_app(App *a);
@@ -37,6 +50,14 @@ namespace deck {
   constexpr int SCREEN_W = 400, SCREEN_H = 300, STATUS_H = 18;
   constexpr int COL_W = 7, ROW_H = 14, LEFT_PAD = 6;
   void draw_status_bar();
+  // Cyberdeck OS shared page chrome for apps & Settings:
+  // header below status bar (title left, optional pill right, 16px divider at y=54),
+  // bottom hint bar (16px divider at y=272, 6x10 hint at y=289), and rounded row bg.
+  void draw_page_header(const char *title, const char *pill = nullptr);
+  void draw_hint_bar(const char *hint, const char *right = nullptr);
+  void draw_rounded_row_bg(int y_top, int h);
+  // Thread-safe floating Toast notification rendered on top of any screen.
+  void toast(const char *msg, uint32_t duration_ms = 2500, bool beep = false);
   // Ask core to repaint on its next loop tick (~5ms) instead of waiting for the
   // periodic 200ms refresh. Apps with a live, network-driven grid (e.g. app-ssh
   // over mosh/SSH) call this when new output arrives so the screen tracks input
@@ -98,7 +119,11 @@ namespace deck {
   // GPIO44 for the C6's "# role=sniffer" announcement and follows it
   // automatically (tearing the eppp link down and handing GPIO43/44 to the
   // UART). Returns true when the request was delivered.
-  bool net_link_request_sniffer();
+  bool net_link_request_sniffer(bool start_listener = true);
+
+  // Ask the C6 to switch back to the gateway role (from sniffer role, where
+  // the control channel does not exist — the request goes over the UART).
+  bool net_link_request_gateway();
 
   // True once the C6 has announced (over the wire) that it is in sniffer role.
   bool net_link_c6_is_sniffer();
@@ -143,6 +168,27 @@ namespace deck {
   // drift — ble.cpp is the only TU that includes BleKeyboard.h).
   extern const uint8_t BK_LCTRL, BK_LSHIFT, BK_ESC, BK_TAB, BK_RETURN,
                        BK_BACKSPACE, BK_UP, BK_DOWN, BK_LEFT, BK_RIGHT;
+
+  // ---- BLE passive scanner (shares radio with BleKeyboard; stops kbd while scanning) ----
+  struct BleScanDev {
+    uint8_t  mac[6];        // big-endian display order
+    uint8_t  addr_type;     // 0=public, 1=random
+    int8_t   rssi;
+    char     name[24];
+    uint16_t company_id;    // 0xFFFF if none
+    uint16_t svc_uuid16;    // 0 if none / non-16bit
+    uint32_t adv_count;
+    uint32_t last_seen_ms;
+    bool     has_name;
+    bool     has_company;
+    bool     has_svc16;
+  };
+  bool        ble_scan_start();
+  void        ble_scan_stop();
+  bool        ble_scan_active();
+  void        ble_scan_clear();
+  int         ble_scan_snapshot(BleScanDev *out, int max_out);
+  const char *ble_company_name(uint16_t company_id);
 
   // ---- audio ----
   enum Notify : uint8_t { NOTIFY_BELL = 0, NOTIFY_CONNECT = 1, NOTIFY_ERROR = 2 };

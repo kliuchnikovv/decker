@@ -6,6 +6,8 @@
 #include "net_link.h"
 
 #include <string.h>
+#include <fcntl.h>
+#include <errno.h>
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
 #include "cJSON.h"
@@ -55,7 +57,29 @@ static bool c6_rpc(const char *req, char *resp, int resp_cap, int timeout_s)
   a.sin_addr.s_addr = inet_addr(C6_CTRL_IP);
 
   bool ok = false;
-  if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  bool nonblock = (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0);
+  int cr = connect(fd, (struct sockaddr *)&a, sizeof(a));
+  bool connected = (cr == 0);
+  if (!connected && nonblock && cr < 0 && errno == EINPROGRESS) {
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(fd, &wfds);
+    struct timeval ctv = { 1, 500000 };   // 1.5 s over 5 MHz SPI
+    if (select(fd + 1, nullptr, &wfds, nullptr, &ctv) > 0) {
+      int so_err = 0;
+      socklen_t slen = sizeof(so_err);
+      if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+        connected = true;
+      }
+    }
+  }
+  if (nonblock) fcntl(fd, F_SETFL, flags);
+  if (!connected) {
+    ESP_LOGW("c6_client", "connect to %s:%d failed (cr=%d errno=%d)",
+             C6_CTRL_IP, C6_CTRL_PORT, cr, errno);
+  }
+  if (connected) {
     // send request + newline framing
     size_t len = strlen(req);
     size_t off = 0;
@@ -312,7 +336,7 @@ void c6_status_poll(void)
   // exists by the time a second (task) caller can contend with the UI.
   if (!s_rpc_lock) s_rpc_lock = xSemaphoreCreateMutex();
   s_poll_started = true;
-  if (xTaskCreate(c6_status_task, "c6_status", 4096, nullptr, 2, nullptr) != pdPASS)
+  if (xTaskCreate(c6_status_task, "c6_status", 6144, nullptr, 2, nullptr) != pdPASS)
     s_poll_started = false;
 }
 

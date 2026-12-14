@@ -2,23 +2,6 @@
 
 Живой список идей и задач. Сделанное убираем отсюда (история — в git).
 
-## В работе
-
-### Связь в поле: Tailscale вместо WireGuard/VPS
-Заменяем сырой WireGuard (`lib/deck_core/vpn.cpp` → VPS) на **Tailscale через
-MicroLink** (нативный ts2021-клиент для ESP32). Доказано на деке: вход в tailnet
-через iPhone-хотспот (двойной CGNAT, DERP), без VPS. См. память
-`field-connectivity-tailscale-spike` и `docs/superpowers/plans` / plan-файл.
-- **Этап 1 — сборка MicroLink в arduino-прошивке деки:** microlink+wireguard
-  компилируются; решены Kconfig-shim, метка в `ml_coord.c`, заглушка
-  `temperature_sensor.h`, добавлен `MosheSP32`. Осталось подтвердить линковку
-  (сборки медленные; LDF в worktree подвисает — обход: `lib_ldf_mode=off` + явные
-  либы, см. память `pio-build-sandbox-workaround`).
-- **Этап 2:** вырезать wg, написать `tailscale.cpp` (обёртка MicroLink: auth-key/
-  wifi из NVS, статус/пиры, сериал `ts set…`), статус-бар + Settings→Tailscale.
-- **Этап 3:** SSH через тайнет (пир-туннель → `ssh_connect` на `100.x`; fallback —
-  fd в `SSH_OPTIONS_FD`).
-
 ## Питание
 - **Калибровка `bat_cal`** и тест батареи под нагрузкой — нужна реальная банка 18650.
 
@@ -46,4 +29,5 @@ MicroLink** (нативный ts2021-клиент для ESP32). Доказан�
 
 ## Сделано (кратко, детали в git)
 Battery-гейдж + WiFi power-save; фикс сенсоров SHTC3 (`delay 5→15`); сон на KEY
-(light/деп, проверено); рефакторинг на `deck_core` + отдельные app-репозитории.
+(light/деп, проверено); рефакторинг на `deck_core` + отдельные app-репозитории;
+Tailscale (MicroLink) на C6-шлюзе + `tailscale.cpp` / Settings / SSH и Mosh через tailnet.

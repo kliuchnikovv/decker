@@ -14,6 +14,9 @@ private:
   SPIClass *_spi = nullptr;
   U8G2 u8g2_wrapper;
   uint8_t *_my_buf = nullptr;
+  uint8_t *_shadow_buf = nullptr;
+  bool _shadow_valid[50] = {false};
+  void invalidateShadow();
 
   void _cmd(uint8_t cmd);
   void _data(const uint8_t *data, size_t len);
@@ -34,6 +37,34 @@ public:
   // Panel-wide inversion (ST7305 0x21 on / 0x20 off). fullInit() leaves it ON,
   // which is the deck's default "dark" look; setInvert(false) is the light theme.
   void setInvert(bool on);
+
+  // --- power / sleep -------------------------------------------------------
+  // HPM (0x38) = panel self-refreshes at ~32 Hz; LPM (0x39) = ~1 Hz. The image
+  // in GRAM is unchanged by the switch, so LPM is what we want while the deck
+  // sleeps (the panel keeps showing the last frame on its own).
+  void setPowerMode(bool lpm);
+  // Display ON (0x29) / OFF (0x28). 0x28 blanks the panel entirely - never use it
+  // for "sleep", use setPowerMode(true) instead.
+  void displayOn();
+  void displayOff();
+
+  // Prepare the panel for the MCU going to sleep: park the SPI pins in a known
+  // idle state and switch the controller to LPM. The pins must be HELD while
+  // the MCU sleeps - see sleepHoldPins()/sleepReleasePins().
+  void sleepPrepare();
+  // Re-arm the panel after the MCU woke up: release the pin holds, switch back
+  // to HPM and make sure the display is on. Cheap enough to call unconditionally.
+  void sleepResume();
+  // Full re-init of the controller (reset + the whole init sequence). Needed if
+  // the panel lost power/reset while the MCU was asleep - the ST7305 then comes
+  // up with "display off" and an empty GRAM, so the frame has to be redrawn.
+  void reinit();
+  // Hold / release the display pins' output level across a sleep window. Without
+  // this the RST pad drops LOW while the TOP power domain is down, which
+  // hardware-resets the ST7305 and blanks the panel (its power-on default is
+  // "display off"), losing the frame we wanted to keep on screen.
+  void sleepHoldPins();
+  void sleepReleasePins();
 
   U8G2 *getU8g2()
   {

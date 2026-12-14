@@ -57,7 +57,9 @@ static const char *TAG = "net_link";
 
 static volatile bool  s_up      = false;
 static volatile bool  s_running = false;   // a link task is live
+static volatile bool  s_task_alive = false;
 static esp_netif_t   *s_netif   = nullptr;
+static bool           s_ip_handler_reg = false;
 static volatile net_link_state_t s_state = NET_LINK_STATE_DOWN;
 
 // ---------------------------------------------------------------------------
@@ -127,8 +129,38 @@ void net_link_serial_exec_line(const String &line) {
   }
 }
 
+static void on_ppp_ip_event(void *, esp_event_base_t, int32_t event_id, void *data)
+{
+  auto *ev = static_cast<ip_event_got_ip_t *>(data);
+  if (!ev || ev->esp_netif != s_netif) return;
+  if (event_id == IP_EVENT_PPP_GOT_IP) {
+    esp_netif_t *n = ev->esp_netif;
+    esp_netif_set_default_netif(n);
+    esp_netif_dns_info_t dns = {};
+    dns.ip.type            = ESP_IPADDR_TYPE_V4;
+    dns.ip.u_addr.ip4.addr = esp_netif_htonl(0x08080808);   // 8.8.8.8
+    esp_netif_set_dns_info(n, ESP_NETIF_DNS_MAIN, &dns);
+    ESP_LOGI(TAG, "LINK_UP, S3 IP " IPSTR " (gw " IPSTR ")",
+             IP2STR(&ev->ip_info.ip), IP2STR(&ev->ip_info.gw));
+    s_up    = true;
+    s_state = NET_LINK_STATE_UP;
+  } else if (event_id == IP_EVENT_PPP_LOST_IP) {
+    s_up = false;
+    if (s_mode == NET_LINK_MODE_GATEWAY && s_netif != nullptr) {
+      s_state = NET_LINK_STATE_CONNECTING;
+      eppp_netif_start(s_netif);
+    }
+  }
+}
+
 static void net_link_task(void *)
 {
+  if (!s_ip_handler_reg) {
+    if (esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, on_ppp_ip_event, nullptr) == ESP_OK) {
+      s_ip_handler_reg = true;
+    }
+  }
+
   eppp_config_t cfg = EPPP_DEFAULT_CLIENT_CONFIG();
   cfg.transport     = EPPP_TRANSPORT_SPI;
   cfg.spi.host      = LINK_SPI_HOST;
@@ -140,29 +172,47 @@ static void net_link_task(void *)
   cfg.spi.is_master = true;             // S3 = SPI master / PPP client
   cfg.spi.freq      = LINK_FREQ_HZ;
 
-  ESP_LOGI(TAG, "eppp_connect: bringing PPP link up over SPI to C6...");
-  esp_netif_t *n = eppp_connect(&cfg);  // blocks in THIS task until the link is up
-  if (n == nullptr) {
-    ESP_LOGE(TAG, "eppp_connect failed");
+  ESP_LOGI(TAG, "eppp_init: bringing PPP link up over SPI to C6...");
+  esp_netif_t *n = nullptr;
+  for (int attempt = 0; attempt < 10 && s_mode == NET_LINK_MODE_GATEWAY; attempt++) {
+    n = eppp_init(EPPP_CLIENT, &cfg);
+    if (n != nullptr) break;
+    ESP_LOGW(TAG, "eppp_init failed (attempt %d/10), retrying...", attempt + 1);
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+  if (n == nullptr || s_mode != NET_LINK_MODE_GATEWAY) {
+    if (n != nullptr) eppp_deinit(n);
     s_running = false;
+    s_task_alive = false;
     vTaskDelete(nullptr);
     return;
   }
 
-  // Client installs its own default route + DNS (nothing is pushed over PPP).
+  s_netif = n;
+  esp_netif_action_start(n, 0, 0, 0);
+  esp_netif_action_connected(n, 0, 0, 0);
   esp_netif_set_default_netif(n);
   esp_netif_dns_info_t dns = {};
   dns.ip.type            = ESP_IPADDR_TYPE_V4;
   dns.ip.u_addr.ip4.addr = esp_netif_htonl(0x08080808);   // 8.8.8.8
   esp_netif_set_dns_info(n, ESP_NETIF_DNS_MAIN, &dns);
-
   esp_netif_ip_info_t ip = {};
   esp_netif_get_ip_info(n, &ip);
   ESP_LOGI(TAG, "LINK_UP, S3 IP " IPSTR " (gw " IPSTR ")", IP2STR(&ip.ip), IP2STR(&ip.gw));
-
-  s_netif = n;
   s_up    = true;
   s_state = NET_LINK_STATE_UP;
+
+  while (s_mode == NET_LINK_MODE_GATEWAY) {
+    if (eppp_perform(n) == ESP_ERR_TIMEOUT) break;
+  }
+
+  s_up = false;
+  s_netif = nullptr;
+  eppp_netif_stop(n, 0);
+  eppp_deinit(n);
+  ESP_LOGI(TAG, "eppp_deinit complete (SPI2 freed)");
+  s_running = false;
+  s_task_alive = false;
   vTaskDelete(nullptr);
 }
 
@@ -201,9 +251,19 @@ bool net_link_start(void)
 
   s_running = true;
   s_state = NET_LINK_STATE_CONNECTING;
+  // Wait briefly if the previous net_link_task is still tearing down SPI2.
+  for (int i = 0; i < 20 && s_task_alive; i++) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  if (s_task_alive) {
+    ESP_LOGW(TAG, "previous net_link_task still active");
+    return true;
+  }
+  s_task_alive = true;
   if (xTaskCreate(net_link_task, "net_link", 4096, nullptr, 5, nullptr) != pdPASS) {
     ESP_LOGE(TAG, "failed to spawn link task");
     s_running = false;
+    s_task_alive = false;
     s_state = NET_LINK_STATE_DOWN;
     return false;  }
   return true;
@@ -253,21 +313,24 @@ static volatile bool s_c6_sniffer = false;        // the C6 said it is a sniffer
 // S3's GPIO matrix can route UART1's RX to GPIO44 while leaving GPIO43 to
 // SPI2. Serial1.begin(rx=44, tx=-1) does exactly that: RX on GPIO44, TX
 // unconnected.
-static bool s_listener_open = false;
+static volatile bool s_listener_open = false;
+static TaskHandle_t  s_listener_task = nullptr;
 
 static void role_listener_task(void *);
 static void net_link_notify_c6_role_impl(bool is_sniffer);
+static void net_link_restart(void);
 
 static void start_role_listener()
 {
-  if (s_listener_open) return;
+  if (s_listener_open || s_listener_task != nullptr) return;
   // RX on GPIO44 only; leave TX alone (-1) so the pin matrix does not claim
   // GPIO43 (SPI2's MOSI) and the eppp link keeps working.
   Serial1.setRxBufferSize(1024);
   Serial1.begin(115200, SERIAL_8N1, LINK_SNIFF_RX, -1);
   s_listener_open = true;
-  if (xTaskCreate(role_listener_task, "role_listen", 3072, nullptr, 3, nullptr) != pdPASS) {
+  if (xTaskCreate(role_listener_task, "role_listen", 3072, nullptr, 3, &s_listener_task) != pdPASS) {
     s_listener_open = false;
+    s_listener_task = nullptr;
   }
 }
 
@@ -286,14 +349,17 @@ static void role_listener_task(void *)
 {
   char line[64];
   int len = 0;
-  for (;;) {
-    while (Serial1.available()) {
+  while (s_listener_open) {
+    while (s_listener_open && Serial1.available()) {
       char c = (char)Serial1.read();
       if (c == '\n' || c == '\r') {
         if (len > 0) {
           line[len] = 0;
           if (strncmp(line, "# role=", 7) == 0) {
             net_link_notify_c6_role_impl(strcmp(line + 7, "sniffer") == 0);
+          } else if (line[0] == 'S' && line[1] == ',' && line[2] >= '0' && line[2] <= '9') {
+            // C6 is already streaming sniffer summaries (e.g. boards out of sync).
+            net_link_notify_c6_role_impl(true);
           }
           len = 0;
         }
@@ -305,12 +371,14 @@ static void role_listener_task(void *)
     }
     vTaskDelay(pdMS_TO_TICKS(20));
   }
+  s_listener_task = nullptr;
+  vTaskDelete(nullptr);
 }
 
 // Ask the C6 to switch to sniffer role. The deck follows automatically once
 // the C6 announces its new role. Returns false if the request could not be
 // delivered (e.g. no PPP link).
-static bool request_sniffer_impl(void)
+static bool request_sniffer_impl(bool start_listener)
 {
   if (s_mode != NET_LINK_MODE_GATEWAY) {
     ESP_LOGW(TAG, "sniffer switch skipped: deck role is already sniffer");
@@ -318,6 +386,7 @@ static bool request_sniffer_impl(void)
   }
   if (!net_link_up()) {
     ESP_LOGW(TAG, "sniffer switch skipped: no PPP link to the C6");
+    if (start_listener) start_role_listener();
     return false;                                     // no control channel
   }
   // Set the flag BEFORE sending the command: the C6 acks and reboots
@@ -327,9 +396,10 @@ static bool request_sniffer_impl(void)
   s_switch_pending = true;
   if (!c6_set_mode("sniffer")) {
     s_switch_pending = false;
+    if (start_listener) start_role_listener();
     return false;
   }
-  start_role_listener();
+  if (start_listener) start_role_listener();
   ESP_LOGW(TAG, "asked the C6 to switch to sniffer role");
   return true;
 }
@@ -337,10 +407,56 @@ static bool request_sniffer_impl(void)
 // True once the C6 has announced that it is in sniffer role.
 static bool c6_is_sniffer_impl(void) { return s_c6_sniffer; }
 
-// Called when a "# role=..." line arrives on the wire. If we had asked for a
-// switch and the C6 says it is now a sniffer, follow it: the eppp link is
-// dead anyway (the C6 is no longer a PPP server), so hand the pads over to
-// the UART.
+// Ask the C6 to become a gateway again.
+//
+// The control channel cannot be used for this: it rides on the eppp/PPP
+// link, and in sniffer role there is no PPP server. But the UART link IS
+// bidirectional — the deck's TX (GPIO43) is the C6's UART RX (GPIO19) — so
+// the deck sends the request as a plain "# role=gateway" line, which the C6's
+// sniffer role picks up and acts on (it persists the flag and reboots).
+static bool request_gateway_impl(void)
+{
+  if (s_mode != NET_LINK_MODE_SNIFFER) return true;   // already there
+  // The port must be open in both directions for this to work.
+  if (!s_listener_open && !Serial1) return false;
+  const char *cmd = "\n# role=gateway\n";
+  Serial1.print(cmd);
+  Serial1.flush();        // let the bytes actually leave before we close the port
+  delay(80);              // and give the C6 a moment to latch them
+  Serial1.print("# role=gateway\n");
+  Serial1.flush();
+  delay(80);
+  // The deck follows immediately: the C6 is about to stop being a sniffer and
+  // to become a PPP server again, so the deck must go back to driving the pads
+  // as SPI. There is no announcement to wait for in the other direction -- in
+  // gateway mode the C6 has no UART to announce on (eppp owns the pads) -- so
+  // the deck switches on its own and brings eppp up again.
+  s_c6_sniffer = false;
+  net_link_mode_set(NET_LINK_MODE_GATEWAY);
+  ESP_LOGW(TAG, "asked the C6 to switch back to the gateway role");
+  net_link_restart();
+  deck::request_render();
+  return true;
+}
+
+// Tear the sniffer-role transport down and bring the eppp link back up.
+//
+// Called after switching back to gateway role. The eppp link task was never
+// started in sniffer role, so there is nothing to stop -- but the UART has
+// to be closed (it owns GPIO43/44, which SPI2's MOSI needs) and the link task
+// has to be started again.
+static void net_link_restart(void)
+{
+  if (s_mode != NET_LINK_MODE_GATEWAY) return;
+  // Always close the UART so GPIO43/44 go back to SPI2, even if the old
+  // net_link_task already exited and cleared s_running.
+  Serial1.end();
+  s_listener_open = false;
+  s_up = false;
+  s_running = false;
+  net_link_start();
+}
+
 static void net_link_notify_c6_role_impl(bool is_sniffer)
 {
   s_c6_sniffer = is_sniffer;
@@ -352,14 +468,24 @@ static void net_link_notify_c6_role_impl(bool is_sniffer)
   // so the deck could never ask it to switch back. The announcement on the
   // wire is the only channel left, and it is authoritative.
   if (!is_sniffer) return;
+  if (s_mode == NET_LINK_MODE_SNIFFER && !s_listener_open) return;
+  s_up = false;
+  s_switch_pending = false;
+  s_listener_open = false;
   net_link_mode_set(NET_LINK_MODE_SNIFFER);
   ESP_LOGW(TAG, "C6 switched to sniffer role; following it");
+  // Wait for net_link_task to see s_mode != GATEWAY and finish eppp_deinit()
+  // BEFORE claiming GPIO43/44 for UART1: spi_bus_free() resets GPIO43/44 to
+  // disabled, which would kill UART1 if it ran after Serial1.begin().
+  for (int i = 0; i < 250 && s_task_alive; i++) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
   // Re-open the port with TX enabled (the listener had TX off).
   Serial1.end();
-  s_listener_open = false;
   Serial1.setRxBufferSize(4096);
   Serial1.begin(115200, SERIAL_8N1, LINK_SNIFF_RX, LINK_SNIFF_TX);
   s_state = NET_LINK_STATE_SNIFFER_ROLE;
+  deck::request_render();
 }
 
 namespace deck {
@@ -367,7 +493,8 @@ C6Role c6_role() {
   return net_link_mode_get() == NET_LINK_MODE_SNIFFER ? C6Role::Sniffer
                                                       : C6Role::Gateway;
 }
-bool net_link_request_sniffer(void) { return request_sniffer_impl(); }
+bool net_link_request_sniffer(bool start_listener) { return request_sniffer_impl(start_listener); }
+bool net_link_request_gateway(void) { return request_gateway_impl(); }
 bool net_link_c6_is_sniffer(void) { return c6_is_sniffer_impl(); }
 void net_link_notify_c6_role(bool is_sniffer) { net_link_notify_c6_role_impl(is_sniffer); }
 }  // namespace deck

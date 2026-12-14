@@ -1,4 +1,5 @@
 #include "ST7305_U8g2.h"
+#include <driver/gpio.h>   // gpio_hold_en/dis - keep the panel alive across sleep
 
 #define SPI_CLK 24000000
 #define ST7305_TILE_WIDTH 38
@@ -44,6 +45,9 @@ ST7305_U8g2::~ST7305_U8g2()
   }
   if (_my_buf) {
     free(_my_buf);
+  }
+  if (_shadow_buf) {
+    free(_shadow_buf);
   }
   if (g_lcd_instance == this) {
     g_lcd_instance = nullptr;
@@ -147,6 +151,18 @@ uint8_t ST7305_U8g2::u8x8_d_st7305_custom(u8x8_t *u8x8, uint8_t msg, uint8_t arg
 
       uint8_t *row_base = tile->tile_ptr - ((uint16_t)x_pos * 8U);
 
+      if (g_lcd_instance->_shadow_buf && x_pos == 0 &&
+          cnt == ST7305_TILE_WIDTH && y_pos < ST7305_TILE_HEIGHT) {
+        size_t row_off = (size_t)y_pos * ST7305_BUFFER_ROW_BYTES;
+        uint8_t *srow = g_lcd_instance->_shadow_buf + row_off;
+        if (g_lcd_instance->_shadow_valid[y_pos] &&
+            memcmp(srow, row_base, ST7305_BUFFER_ROW_BYTES) == 0) {
+          break;
+        }
+        memcpy(srow, row_base, ST7305_BUFFER_ROW_BYTES);
+        g_lcd_instance->_shadow_valid[y_pos] = true;
+      }
+
       uint8_t col_bounds[] = {(uint8_t)(0x3C - addr_end), (uint8_t)(0x3C - addr_start)};
       g_lcd_instance->_cmd_data(0x2A, col_bounds, sizeof(col_bounds));
 
@@ -212,6 +228,12 @@ void ST7305_U8g2::begin(uint8_t tile_buf_height, const u8g2_cb_t *rotation)
   }
   memset(_my_buf, 0, buf_sz);
 
+  _shadow_buf = (uint8_t *)malloc(buf_sz);
+  if (_shadow_buf) {
+    memset(_shadow_buf, 0, buf_sz);
+  }
+  invalidateShadow();
+
   u8g2_SetupBuffer(u, _my_buf, tbh, u8g2_ll_hvline_vertical_top_lsb, rotation);
   u8g2_InitDisplay(u);
   u8g2_SetPowerSave(u, 0);
@@ -222,8 +244,92 @@ void ST7305_U8g2::setInvert(bool on)
   _cmd(on ? 0x21 : 0x20);   // ST7305: 0x21 = inversion on, 0x20 = off
 }
 
+void ST7305_U8g2::setPowerMode(bool lpm)
+{
+  _cmd(lpm ? 0x39 : 0x38);  // 0x39 = LPM (~1 Hz refresh), 0x38 = HPM (~32 Hz)
+  delay(120);               // datasheet: the mode switch needs settling time
+}
+
+void ST7305_U8g2::displayOn()
+{
+  _cmd(0x29);
+  delay(20);
+}
+
+void ST7305_U8g2::displayOff()
+{
+  _cmd(0x28);
+  delay(20);
+}
+
+// Full controller re-init. The ST7305 boots into "display off" with an empty
+// GRAM, so a reset (however it happened) means the panel has to be brought up
+// from scratch before anything can be drawn. fullInit() already pulses RST as
+// its first step, so there is no extra reset() here.
+void ST7305_U8g2::reinit()
+{
+  fullInit();
+}
+
+// Park the SPI lines in their idle state before the MCU stops driving them.
+// CS must be HIGH (chip deselected) and DC LOW (the ST7305 samples DC on the
+// clock edge - a floating DC would look like random command/data traffic).
+void ST7305_U8g2::sleepPrepare()
+{
+  digitalWrite(_cs, HIGH);
+  digitalWrite(_dc, LOW);
+  digitalWrite(_rst, HIGH);
+  digitalWrite(_sck, LOW);
+  digitalWrite(_mosi, LOW);
+  setPowerMode(true);       // LPM: 1 Hz refresh instead of 32 Hz while asleep
+}
+
+// Wake-up counterpart: the panel may have been reset (or may still be in LPM),
+// so bring it back to a known-good state before the UI paints over it.
+void ST7305_U8g2::sleepResume()
+{
+  // Pins were held across sleep so the ST7305 kept its GRAM intact in LPM.
+  // Switch back to HPM and assert display-on without pulsing RST (reinit()
+  // would wipe GRAM and flash a blank screen for ~250 ms on every wake).
+  setPowerMode(false);
+  displayOn();
+}
+
+// Hold the display pins' levels across the sleep window. The ESP32-S3 powers
+// the TOP domain down during light sleep; un-held pads fall to their sleep
+// state, and a low RST pulse resets the ST7305 - which blanks the panel and
+// throws away the frame we wanted to keep. Holding keeps every pad exactly
+// where we parked it.
+void ST7305_U8g2::sleepHoldPins()
+{
+  const gpio_num_t pins[] = {
+    (gpio_num_t)_cs, (gpio_num_t)_dc, (gpio_num_t)_rst,
+    (gpio_num_t)_sck, (gpio_num_t)_mosi,
+  };
+  for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
+    gpio_hold_en(pins[i]);
+  }
+}
+
+void ST7305_U8g2::sleepReleasePins()
+{
+  const gpio_num_t pins[] = {
+    (gpio_num_t)_cs, (gpio_num_t)_dc, (gpio_num_t)_rst,
+    (gpio_num_t)_sck, (gpio_num_t)_mosi,
+  };
+  for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
+    gpio_hold_dis(pins[i]);
+  }
+}
+
+void ST7305_U8g2::invalidateShadow()
+{
+  memset(_shadow_valid, 0, sizeof(_shadow_valid));
+}
+
 void ST7305_U8g2::fullInit()
 {
+  invalidateShadow();
   reset();
 
   const uint8_t d6[] = {0x17, 0x02};

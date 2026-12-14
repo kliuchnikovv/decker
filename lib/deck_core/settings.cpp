@@ -190,40 +190,80 @@ static constexpr int SS_MAIN_N = 5;
 static int main_sel = 0;
 static int about_scroll = 0;   // SS_ABOUT vertical scroll (rows)
 
-// Draw a menu row: optional icon + label; invert-selected background.
-static void draw_menu_row(int y, int row_h, bool sel, uint16_t icon, const char *label)
+// Shared Cyberdeck OS page chrome: title left, pill right, 16px margins.
+static void ss_begin_page(const char *title, const char *pill = "SETTINGS")
+{
+  u8g2->clearBuffer();
+  u8g2->setDrawColor(1);
+  draw_status_bar();
+  u8g2->setFont(u8g2_font_10x20_tf);
+  u8g2->drawStr(16, 46, title);
+  if (pill && pill[0]) {
+    u8g2->setFont(u8g2_font_6x10_tf);
+    int pw = u8g2->getStrWidth(pill) + 12;
+    int px = SCREEN_W - 16 - pw;
+    u8g2->drawRFrame(px, 30, pw, 15, 4);
+    u8g2->drawStr(px + 6, 41, pill);
+  }
+  u8g2->drawHLine(16, 54, SCREEN_W - 32);
+}
+
+static void ss_end_page(const char *hint)
+{
+  u8g2->setDrawColor(1);
+  u8g2->drawHLine(16, 272, SCREEN_W - 32);
+  u8g2->setFont(u8g2_font_6x10_tf);
+  u8g2->drawStr(16, 289, hint);
+  u8g2->sendBuffer();
+}
+
+// Draw a rounded menu row: optional icon + label + optional right-aligned value.
+static void draw_menu_row(int y, int row_h, bool sel, uint16_t icon,
+                          const char *label, const char *val = nullptr)
 {
   if (sel) {
     u8g2->setDrawColor(1);
-    u8g2->drawBox(0, y - (row_h - 6), SCREEN_W, row_h);
+    u8g2->drawRBox(16, y - (row_h - 6), SCREEN_W - 32, row_h, 4);
     u8g2->setDrawColor(0);
   }
   if (icon == ICON_VPN_SHIELD) {
-    draw_vpn_shield(LEFT_PAD + 2, y - 16, false);   // outline shield in the icon slot
+    draw_vpn_shield(26, y - 16, false);   // outline shield in the icon slot
   } else if (icon) {
     u8g2->setFont(u8g2_font_nerd15_tf);
-    u8g2->drawGlyph(LEFT_PAD, y - 2, icon);
+    u8g2->drawGlyph(24, y - 1, icon);
   }
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD + 24, y, label);
+  u8g2->setFont(u8g2_font_7x14_tf);
+  u8g2->drawStr(48, y - 1, label);
+  if (val && val[0]) {
+    u8g2->setFont(u8g2_font_6x12_tf);
+    int vw = u8g2->getStrWidth(val);
+    u8g2->drawStr(SCREEN_W - 24 - vw, y - 1, val);
+  }
   if (sel) u8g2->setDrawColor(1);
 }
 
 static void ss_render_main()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Settings");
-  u8g2->drawHLine(0, 54, SCREEN_W);
-  // 5 grouped items — roomier spacing (matches the submenu screens).
-  int y = 82;
+  ss_begin_page("Settings", "DECKER OS");
+  const c6_status_t *cs = c6_status_cached();
+  char v_net[20], v_scr[24], v_snd[16], v_sys[16];
+  if (c6_role() == C6Role::Sniffer)      snprintf(v_net, sizeof(v_net), "sniffer");
+  else if (net_link_up() && cs->wifi_up) snprintf(v_net, sizeof(v_net), "%.14s", cs->ssid);
+  else                                   snprintf(v_net, sizeof(v_net), "offline");
+  snprintf(v_scr, sizeof(v_scr), "%s · %s", theme_dark ? "Dark" : "Light", term_font().name);
+  if (audio_enabled()) snprintf(v_snd, sizeof(v_snd), "on %d%%", audio_volume());
+  else                 snprintf(v_snd, sizeof(v_snd), "off");
+  int pct = bat_percent();
+  if (pct >= 0) snprintf(v_sys, sizeof(v_sys), "BAT %d%%", pct);
+  else          snprintf(v_sys, sizeof(v_sys), "sensors");
+  const char *vals[SS_MAIN_N] = { v_net, v_scr, v_snd, v_sys, "ST7305" };
+
+  int y = 84;
   for (int i = 0; i < SS_MAIN_N; i++) {
-    draw_menu_row(y, 24, i == main_sel, SS_MAIN_ICONS[i], SS_MAIN_ITEMS[i]);
-    y += 30;
+    draw_menu_row(y, 26, i == main_sel, SS_MAIN_ICONS[i], SS_MAIN_ITEMS[i], vals[i]);
+    y += 32;
   }
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page("UP/DN select   ENTER open   ESC back");
 }
 
 // --- Time zone list (SS_TZ) ---
@@ -231,15 +271,12 @@ static int tz_top = 0;
 
 static void ss_render_tz()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Time zone");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Time zone", "SYSTEM");
 
   u8g2->setFont(u8g2_font_7x14_tf);
-  int y = 76;
-  int row_h = 18;
-  int max_vis = (SCREEN_H - 20 - y) / row_h;
+  int y = 78;
+  int row_h = 20;
+  int max_vis = (264 - y) / row_h;
   if (tz_sel < tz_top) tz_top = tz_sel;
   if (tz_sel >= tz_top + max_vis) tz_top = tz_sel - max_vis + 1;
 
@@ -247,68 +284,50 @@ static void ss_render_tz()
     bool sel = (i == tz_sel);
     if (sel) {
       u8g2->setDrawColor(1);
-      u8g2->drawBox(0, y - 12, SCREEN_W, row_h);
+      u8g2->drawRBox(16, y - 14, SCREEN_W - 32, row_h, 4);
       u8g2->setDrawColor(0);
     }
-    char line[48];
-    snprintf(line, sizeof(line), "%s %s",
-             (i == tz_sel && sel) ? "" : " ", TZ_ENTRIES[i].name);
-    u8g2->drawStr(LEFT_PAD + 4, y, line);
+    u8g2->drawStr(24, y, TZ_ENTRIES[i].name);
     if (sel) u8g2->setDrawColor(1);
     y += row_h;
   }
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] pick  [Enter] apply  [Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page("UP/DN pick   ENTER apply   ESC back");
 }
 
 // --- Font picker (SS_FONT) ---
 static void ss_render_font()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "SSH font");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("SSH font", "SCREEN");
 
-  u8g2->setFont(u8g2_font_7x14_tf);
-  int y = 78;
-  int row_h = 22;
+  int y = 80;
+  int row_h = 24;
   for (int i = 0; i < TERM_FONT_N; i++) {
     bool sel = (i == term_font_sel);
     if (sel) {
       u8g2->setDrawColor(1);
-      u8g2->drawBox(0, y - 14, SCREEN_W, row_h);
+      u8g2->drawRBox(16, y - 16, SCREEN_W - 32, row_h, 4);
       u8g2->setDrawColor(0);
     }
     u8g2->setFont(TERM_FONTS[i].font);
-    // Small preview: font's own name in itself.
-    char preview[24];
-    snprintf(preview, sizeof(preview), " %s", TERM_FONTS[i].name);
-    u8g2->drawStr(LEFT_PAD + 4, y, preview);
+    u8g2->drawStr(24, y, TERM_FONTS[i].name);
     if (sel) u8g2->setDrawColor(1);
     y += row_h;
   }
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] pick  [Enter] apply  [Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page("UP/DN pick   ENTER apply   ESC back");
 }
 
 // --- Generic two-level submenu renderer (Screen / Network / System) ---
 static void ss_render_submenu(const char *title, const char *const *items,
-                              const uint16_t *icons, int n, int sel)
+                              const uint16_t *icons, const char *const *vals,
+                              int n, int sel)
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, title);
-  u8g2->drawHLine(0, 54, SCREEN_W);
-  int y = 82;
+  ss_begin_page(title, "SETTINGS");
+  int y = 84;
   for (int i = 0; i < n; i++) {
-    draw_menu_row(y, 24, i == sel, icons[i], items[i]);
-    y += 30;
+    draw_menu_row(y, 26, i == sel, icons[i], items[i], vals ? vals[i] : nullptr);
+    y += 32;
   }
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page("UP/DN select   ENTER open   ESC back");
 }
 
 // --- Screen submenu (SS_SCREEN): display-surface settings ---
@@ -320,17 +339,26 @@ static int sound_sel = 0;   // SS_SOUND field cursor: 0 = enabled, 1 = volume
 
 static void ss_render_screen()
 {
-  ss_render_submenu("Screen", SS_SCREEN_ITEMS, SS_SCREEN_ICONS, SS_SCREEN_N, screen_sel);
+  char v_slp[16], v_dim[12];
+  if (pwr_light_s == 0) snprintf(v_slp, sizeof(v_slp), "off");
+  else if (pwr_light_s % 60 == 0) snprintf(v_slp, sizeof(v_slp), "%d min", pwr_light_s / 60);
+  else snprintf(v_slp, sizeof(v_slp), "%ds", pwr_light_s);
+  if (dim_n == 0) snprintf(v_dim, sizeof(v_dim), "off");
+  else            snprintf(v_dim, sizeof(v_dim), "1/%d", dim_n);
+  const char *vals[SS_SCREEN_N] = {
+    theme_dark ? "Dark" : "Light",
+    term_font().name,
+    v_slp,
+    v_dim,
+  };
+  ss_render_submenu("Screen", SS_SCREEN_ITEMS, SS_SCREEN_ICONS, vals, SS_SCREEN_N, screen_sel);
 }
 
 // --- Dim level (SS_DIM): dither density for grey/dim terminal text ---
 // Left/Right slide dim_n; a sample line previews the effect live.
 static void ss_render_dim()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Dim level");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Dim level", "SCREEN");
 
   u8g2->setFont(u8g2_font_7x14_tf);
   char buf[40];
@@ -352,20 +380,42 @@ static void ss_render_dim()
     u8g2->setDrawColor(1);
   }
 
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[<>] level  [Enter] save  [Esc] cancel");
-  u8g2->sendBuffer();
+  ss_end_page("LT/RT level   ENTER save   ESC cancel");
 }
 
-// --- Network submenu (SS_NETWORK): WiFi / Tailscale / Bluetooth ---
-static const char *SS_NETWORK_ITEMS[]    = { "WiFi",  "Tailscale", "Bluetooth" };
-static const uint16_t SS_NETWORK_ICONS[] = { 0xF1EB,  ICON_VPN_SHIELD, 0xF293   };
-static constexpr int SS_NETWORK_N = 3;
+// --- Network submenu (SS_NETWORK): WiFi / Tailscale / Bluetooth / C6 mode ---
+static constexpr int SS_NETWORK_N = 4;
 static int network_sel = 0;
+static String net_msg;
+static uint32_t net_msg_ms = 0;
 
 static void ss_render_network()
 {
-  ss_render_submenu("Network", SS_NETWORK_ITEMS, SS_NETWORK_ICONS, SS_NETWORK_N, network_sel);
+  const c6_status_t *cs = c6_status_cached();
+  const char *items[SS_NETWORK_N] = { "WiFi", "Tailscale", "Bluetooth", "C6 radio" };
+  static const uint16_t icons[SS_NETWORK_N] = { 0xF1EB, ICON_VPN_SHIELD, 0xF293, 0xF012 };
+
+  char v_wifi[20], v_vpn[16];
+  if (net_link_up() && cs->wifi_up) snprintf(v_wifi, sizeof(v_wifi), "%.14s", cs->ssid);
+  else                              snprintf(v_wifi, sizeof(v_wifi), "off");
+  if (!ts_is_enabled())             snprintf(v_vpn, sizeof(v_vpn), "off");
+  else if (cs->vpn_state[0])        snprintf(v_vpn, sizeof(v_vpn), "%.14s", cs->vpn_state);
+  else                              snprintf(v_vpn, sizeof(v_vpn), "connecting");
+  const char *v_bt = !bt_enabled ? "off" : (ble_kbd.isConnected() ? "conn" : "on");
+  const char *v_c6 = (deck::c6_role() == deck::C6Role::Sniffer) ? "sniffer" : "gateway";
+  const char *vals[SS_NETWORK_N] = { v_wifi, v_vpn, v_bt, v_c6 };
+
+  ss_begin_page("Network", "SETTINGS");
+  int y = 84;
+  for (int i = 0; i < SS_NETWORK_N; i++) {
+    draw_menu_row(y, 26, i == network_sel, icons[i], items[i], vals[i]);
+    y += 32;
+  }
+  if (net_msg.length() && millis() - net_msg_ms < 3000) {
+    u8g2->setFont(u8g2_font_6x12_tf);
+    u8g2->drawStr(16, y + 10, net_msg.c_str());
+  }
+  ss_end_page("UP/DN select   ENTER open   ESC back");
 }
 
 // --- System submenu (SS_SYSTEM): Sensors / Battery / Time zone ---
@@ -376,36 +426,40 @@ static int system_sel = 0;
 
 static void ss_render_system()
 {
-  ss_render_submenu("System", SS_SYSTEM_ITEMS, SS_SYSTEM_ICONS, SS_SYSTEM_N, system_sel);
+  char v_bat[12];
+  int pct = bat_percent();
+  if (pct >= 0) snprintf(v_bat, sizeof(v_bat), "%d%%", pct);
+  else          snprintf(v_bat, sizeof(v_bat), "--");
+  const char *vals[SS_SYSTEM_N] = {
+    sysmon_sb ? "bar on" : "bar off",
+    v_bat,
+    TZ_ENTRIES[tz_sel].name,
+  };
+  ss_render_submenu("System", SS_SYSTEM_ITEMS, SS_SYSTEM_ICONS, vals, SS_SYSTEM_N, system_sel);
 }
 
 // --- Theme picker (SS_THEME): live-previews as you move, saves on Enter ---
 static void ss_render_theme()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Theme");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Theme", "SCREEN");
 
   static const char *THEME_NAMES[2] = { "Dark", "Light" };  // [0]=dark, [1]=light
   int sel = theme_dark ? 0 : 1;
-  int y = 90;
+  int y = 88;
   int row_h = 26;
   for (int i = 0; i < 2; i++) {
     bool s = (i == sel);
     if (s) {
       u8g2->setDrawColor(1);
-      u8g2->drawBox(0, y - 18, SCREEN_W, row_h);
+      u8g2->drawRBox(16, y - 18, SCREEN_W - 32, row_h, 4);
       u8g2->setDrawColor(0);
     }
-    u8g2->setFont(u8g2_font_10x20_tf);
-    u8g2->drawStr(LEFT_PAD + 6, y, THEME_NAMES[i]);
+    u8g2->setFont(u8g2_font_7x14_tf);
+    u8g2->drawStr(24, y, THEME_NAMES[i]);
     if (s) u8g2->setDrawColor(1);
     y += row_h + 6;
   }
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] preview  [Enter] save  [Esc] cancel");
-  u8g2->sendBuffer();
+  ss_end_page("UP/DN preview   ENTER save   ESC cancel");
 }
 
 // --- Sensors screen (used to be inline in Settings main) ---
@@ -415,10 +469,7 @@ static void ss_render_sensors()
     sett_last_sensor_ms = millis();
     shtc3_read();
   }
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Sensors");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Sensors", "SYSTEM");
   int y = 82; char buf[80];
   auto row = [&](uint16_t icon, const char *text) {
     if (icon) {
@@ -466,18 +517,13 @@ static void ss_render_sensors()
   u8g2->drawFrame(LEFT_PAD - 3, y - ROW_H + 1, tw + 6, ROW_H + 6);
   u8g2->drawStr(LEFT_PAD, y, buf);
 
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] toggle status bar   [Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page("ENTER toggle status bar   ESC back");
 }
 
 // --- Battery diagnostics / calibration (SS_BATTERY) ---
 static void ss_render_battery()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Battery");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Battery", "SYSTEM");
   int y = 82; char buf[80];
   auto row = [&](uint16_t icon, const char *text) {
     u8g2->setFont(u8g2_font_nerd15_tf);
@@ -493,67 +539,53 @@ static void ss_render_battery()
   row(0xF0E7, buf);                                    // bolt
   snprintf(buf, sizeof(buf), "pin %d mV  x%.3f", bat_raw_pin_mv, bat_cal);
   row(0xF085, buf);                                    // cogs (raw / cal)
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
-                "[<]/[>] calib  [Enter] save  [Esc] cancel");
-  u8g2->sendBuffer();
+  ss_end_page("LT/RT calib   ENTER save   ESC cancel");
 }
 
 // --- Sound (SS_SOUND) ---
 static void ss_render_sound()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Sound");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Sound", "SETTINGS");
 
   auto row = [&](int ry, bool sel, const char *label, const char *val) {
-    if (sel) { u8g2->drawBox(0, ry - 16, SCREEN_W, 22); u8g2->setDrawColor(0); }
+    if (sel) { u8g2->drawRBox(16, ry - 16, SCREEN_W - 32, 24, 4); u8g2->setDrawColor(0); }
     u8g2->setFont(u8g2_font_7x14_tf);
-    u8g2->drawStr(LEFT_PAD + 6, ry, label);
-    u8g2->drawStr(SCREEN_W - 6 - u8g2->getStrWidth(val), ry, val);
+    u8g2->drawStr(24, ry, label);
+    u8g2->drawStr(SCREEN_W - 24 - u8g2->getStrWidth(val), ry, val);
     if (sel) u8g2->setDrawColor(1);
   };
   char vb[16];
-  row(90, sound_sel == 0, "Enabled", audio_enabled() ? "on" : "off");
+  row(88, sound_sel == 0, "Enabled", audio_enabled() ? "on" : "off");
   snprintf(vb, sizeof(vb), "%d%%", audio_volume());
   row(120, sound_sel == 1, "Volume", vb);
 
-  u8g2->setFont(u8g2_font_6x13_tf);
+  u8g2->setFont(u8g2_font_6x12_tf);
   if (!audio_available())
-    u8g2->drawStr(LEFT_PAD, 160, "codec: not detected");
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
-                "[up/dn] field [<]/[>] change [Enter] test [Esc] back");
-  u8g2->sendBuffer();
+    u8g2->drawStr(16, 160, "codec: not detected");
+  ss_end_page("UP/DN field   LT/RT change   ENTER test   ESC back");
 }
 
 // --- Sleep timeouts (SS_SLEEP) ---
 static void ss_render_sleep()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Sleep");
-  u8g2->drawHLine(0, 54, SCREEN_W);
-  char buf[32];
+  ss_begin_page("Sleep", "SCREEN");
   auto fmt = [](uint16_t s, char *out, size_t n) {
     if (s == 0)            snprintf(out, n, "off");
     else if (s % 60 == 0)  snprintf(out, n, "%d min", s / 60);
     else                   snprintf(out, n, "%d:%02d", s / 60, s % 60);
   };
   auto row = [&](int ry, bool sel, const char *label, uint16_t val) {
-    if (sel) { u8g2->drawBox(0, ry - 16, SCREEN_W, 22); u8g2->setDrawColor(0); }
+    if (sel) { u8g2->drawRBox(16, ry - 16, SCREEN_W - 32, 24, 4); u8g2->setDrawColor(0); }
     char vb[24]; fmt(val, vb, sizeof(vb));
     u8g2->setFont(u8g2_font_7x14_tf);
-    u8g2->drawStr(LEFT_PAD + 6, ry, label);
-    u8g2->drawStr(SCREEN_W - 6 - u8g2->getStrWidth(vb), ry, vb);
+    u8g2->drawStr(24, ry, label);
+    u8g2->drawStr(SCREEN_W - 24 - u8g2->getStrWidth(vb), ry, vb);
     if (sel) u8g2->setDrawColor(1);
   };
-  row(90, true, "Light sleep after", pwr_light_s);
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, 160, "KEY: tap to sleep, tap again to wake.");
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
-                "[<]/[>] +-30s   [Enter] save   [Esc] back");
-  u8g2->sendBuffer();
+  row(88, true, "Light sleep after", pwr_light_s);
+  u8g2->setFont(u8g2_font_6x12_tf);
+  u8g2->drawStr(16, 140, "BOOT: tap to sleep, tap again to wake.");
+  ss_end_page("LT/RT +-30s   ENTER save   ESC back");
 }
 
 // --- WiFi status + sub-actions (SS_WIFI) ---
@@ -564,10 +596,7 @@ static int wifi_sel = 0;
 
 static void ss_render_wifi()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "WiFi");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("WiFi", "NETWORK");
 
   u8g2->setFont(u8g2_font_7x14_tf);
   int y = 76; char buf[80];
@@ -590,14 +619,12 @@ static void ss_render_wifi()
     y += (ROW_H + 2) * 2;
   }
 
-  u8g2->drawHLine(0, y + 2, SCREEN_W); y += 26;
+  u8g2->drawHLine(16, y + 2, SCREEN_W - 32); y += 24;
   for (int i = 0; i < SS_WIFI_N; i++) {
-    draw_menu_row(y, 24, i == wifi_sel, SS_WIFI_ICONS[i], SS_WIFI_ACTIONS[i]);
-    y += 28;
+    draw_menu_row(y, 26, i == wifi_sel, SS_WIFI_ICONS[i], SS_WIFI_ACTIONS[i]);
+    y += 30;
   }
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page("UP/DN select   ENTER open   ESC back");
 }
 
 // --- known networks list ---
@@ -605,10 +632,7 @@ static int known_sel = 0;
 
 static void ss_render_known()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Known networks");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Known networks", "WIFI");
   u8g2->setFont(u8g2_font_7x14_tf);
   const c6_status_t *cs = c6_status_cached();
   if (c6_known_n == 0) {
@@ -625,10 +649,7 @@ static void ss_render_known()
       y += ROW_H + 2;
     }
   }
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
-                "up/down   [Del/Backspace] forget   [Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page("UP/DN   DEL/BKSP forget   ESC back");
 }
 
 static void start_scan()
@@ -697,10 +718,7 @@ static void ss_render_pick()
   int n = scan_n;
   if (n <= 0) { ss = SS_SCAN; return; }
 
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 44, "Pick network");
-  u8g2->drawHLine(0, 52, SCREEN_W);
+  ss_begin_page("Pick network", "WIFI");
 
   u8g2->setFont(u8g2_font_7x14_tf);
   int max_visible = (SCREEN_H - 60) / (ROW_H + 2);
@@ -718,19 +736,14 @@ static void ss_render_pick()
     y += ROW_H + 2;
   }
 
-  u8g2->setFont(u8g2_font_6x13_tf);
   char ftr[80];
-  snprintf(ftr, sizeof(ftr), "%d nets   [Enter] pick   [r] rescan   [Esc] back", n);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, ftr);
-  u8g2->sendBuffer();
+  snprintf(ftr, sizeof(ftr), "%d nets   ENTER pick   [r] rescan   ESC back", n);
+  ss_end_page(ftr);
 }
 
 static void ss_render_pass()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Password");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Password", "WIFI");
 
   u8g2->setFont(u8g2_font_7x14_tf);
   char buf[80];
@@ -749,11 +762,8 @@ static void ss_render_pass()
     u8g2->drawStr(cx, 112, "_");
   }
 
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8,
-                pass_show ? "[Left] hide   [Enter] connect   [Esc] back"
-                          : "[Left] show   [Enter] connect   [Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page(pass_show ? "LEFT hide   ENTER connect   ESC back"
+                        : "LEFT show   ENTER connect   ESC back");
 }
 
 static void start_connect()
@@ -832,10 +842,7 @@ static uint32_t bt_msg_ms = 0;
 
 static void ss_render_bt()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Bluetooth");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Bluetooth", "NETWORK");
 
   u8g2->setFont(u8g2_font_7x14_tf);
   int y = 76; char buf[80];
@@ -850,25 +857,20 @@ static void ss_render_bt()
   }
   y += ROW_H + 2;
 
-  u8g2->drawHLine(0, y + 2, SCREEN_W); y += 26;
+  u8g2->drawHLine(16, y + 2, SCREEN_W - 32); y += 26;
   for (int i = 0; i < SS_BT_N; i++) {
     char label[40];
     if (i == 1) snprintf(label, sizeof(label), "BLE: %s", bt_enabled ? "on" : "off");
     else        snprintf(label, sizeof(label), "%s", SS_BT_ITEMS[i]);
-    draw_menu_row(y, 24, i == bt_menu_sel, SS_BT_ICONS[i], label);
-    y += 28;
+    draw_menu_row(y, 26, i == bt_menu_sel, SS_BT_ICONS[i], label);
+    y += 30;
   }
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[up/dn] nav  [Enter] ok  [Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page("UP/DN select   ENTER open   ESC back");
 }
 
 static void ss_render_bt_name()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Device name");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Device name", "BLUETOOTH");
 
   u8g2->setFont(u8g2_font_7x14_tf);
   u8g2->drawStr(LEFT_PAD, 90, "name:");
@@ -880,9 +882,7 @@ static void ss_render_bt_name()
     int cx = LEFT_PAD + (6 + (int)vis.length()) * COL_W;
     u8g2->drawStr(cx, 90, "_");
   }
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] save   [Esc] cancel");
-  u8g2->sendBuffer();
+  ss_end_page("ENTER save   ESC cancel");
 }
 
 bool settings_key(uint8_t k)
@@ -910,6 +910,22 @@ bool settings_key(uint8_t k)
           case 0: wifi_sel = 0; c6_refresh_known(); ss = SS_WIFI; return true;
           case 1:                  ss = SS_VPN;  return true;
           case 2: bt_menu_sel = 0; ss = SS_BT;   return true;
+          case 3:
+            if (deck::c6_role() == deck::C6Role::Sniffer) {
+              if (deck::net_link_request_gateway()) {
+                net_msg = "Switching C6 to gateway...";
+              } else {
+                net_msg = "UART not ready";
+              }
+            } else {
+              if (deck::net_link_request_sniffer()) {
+                net_msg = "Switching C6 to sniffer...";
+              } else {
+                net_msg = "No PPP (checking UART...)";
+              }
+            }
+            net_msg_ms = millis();
+            return true;
         }
       }
       if (k == CK_ESC) { ss = SS_MAIN; }
@@ -1135,10 +1151,7 @@ bool settings_key(uint8_t k)
 // --- Tailscale status + toggle (SS_VPN). Auth key is provisioned over USB serial. ---
 static void ss_render_vpn()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Tailscale");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Tailscale", "NETWORK");
 
   u8g2->setFont(u8g2_font_7x14_tf);
   int y = 78; char buf[80];
@@ -1162,22 +1175,17 @@ static void ss_render_vpn()
   snprintf(buf, sizeof(buf), "Key:   %s", key_status);
   u8g2->drawStr(LEFT_PAD, y, buf); y += ROW_H + 10;
 
-  u8g2->drawHLine(0, y - 8, SCREEN_W);
-  draw_menu_row(y + 14, 24, true, ICON_VPN_SHIELD,
+  u8g2->drawHLine(16, y - 8, SCREEN_W - 32);
+  draw_menu_row(y + 14, 26, true, ICON_VPN_SHIELD,
                 ts_is_enabled() ? "Turn Tailscale off" : "Turn Tailscale on");
 
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] toggle  [e] auth key  [Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page("ENTER toggle   [e] auth key   ESC back");
 }
 
 // --- About (SS_ABOUT): device identity, build, live stats + a small mascot ---
 static void ss_render_about()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "About");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("About", "DECKER OS");
 
   // Mascot in the free bottom-right area (text lines are short + left-aligned).
   deck::draw_mascot(SCREEN_W - deck::MASCOT_W - 10, SCREEN_H - deck::MASCOT_H - 18);
@@ -1211,19 +1219,13 @@ static void ss_render_about()
     u8g2->drawStr(LEFT_PAD, y, lines[i]);
     y += row;
   }
-  u8g2->setFont(u8g2_font_6x13_tf);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 4,
-                (n > vis) ? "[up/dn] scroll   [Esc] back" : "[Esc] back");
-  u8g2->sendBuffer();
+  ss_end_page((n > vis) ? "UP/DN scroll   ESC back" : "ESC back");
 }
 
 // --- Tailscale auth-key entry (SS_TS_KEY) ---
 static void ss_render_ts_key()
 {
-  u8g2->clearBuffer(); u8g2->setDrawColor(1); draw_status_bar();
-  u8g2->setFont(u8g2_font_10x20_tf);
-  u8g2->drawStr(LEFT_PAD, 46, "Auth key");
-  u8g2->drawHLine(0, 54, SCREEN_W);
+  ss_begin_page("Auth key", "TAILSCALE");
 
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, 78, "tskey-auth-...");
@@ -1240,8 +1242,7 @@ static void ss_render_ts_key()
   char cnt[24]; snprintf(cnt, sizeof(cnt), "%d chars", (int)ts_key_input.length());
   u8g2->setFont(u8g2_font_6x13_tf);
   u8g2->drawStr(LEFT_PAD, 128, cnt);
-  u8g2->drawStr(LEFT_PAD, SCREEN_H - 8, "[Enter] save   [Esc] cancel");
-  u8g2->sendBuffer();
+  ss_end_page("ENTER save   ESC cancel");
 }
 
 void settings_render()
@@ -1284,5 +1285,6 @@ bool deck_settings_busy()
 }
 
 App settings_app = { "Settings", "wifi + sensors + uptime", 0xF013, 100,
-                      settings_enter, settings_key, settings_render };
+                      settings_enter, settings_key, settings_render,
+                      nullptr, AppCategory::System };
 REGISTER_APP(settings_app);

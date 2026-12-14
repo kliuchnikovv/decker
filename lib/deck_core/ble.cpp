@@ -3,6 +3,7 @@
 // via the deck::ble_* wrappers below. (Relocated from src/main.cpp ~84-118.)
 #include "deck_core_internal.h"
 #include <NimBLEDevice.h>   // for deleteAllBonds() (clear pairings)
+#include <string.h>
 
 BleKeyboard ble_kbd("Decker", "DIY", 100);
 bool   ble_inited = false;
@@ -79,4 +80,137 @@ namespace deck {
   const uint8_t BK_DOWN      = KEY_DOWN_ARROW;
   const uint8_t BK_LEFT      = KEY_LEFT_ARROW;
   const uint8_t BK_RIGHT     = KEY_RIGHT_ARROW;
+
+  // ---- BLE passive scanner ----
+  static constexpr int BLE_SCAN_CAP = 64;
+  static BleScanDev    s_ble_devs[BLE_SCAN_CAP];
+  static int           s_ble_cnt = 0;
+  static bool          s_ble_scanning = false;
+  static portMUX_TYPE  s_ble_mux = portMUX_INITIALIZER_UNLOCKED;
+
+  class DeckScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
+    void onResult(NimBLEAdvertisedDevice *dev) override {
+      const uint8_t *nat = dev->getAddress().getNative();
+      uint8_t mac[6] = { nat[5], nat[4], nat[3], nat[2], nat[1], nat[0] };
+      uint32_t now = millis();
+
+      uint16_t cid = 0xFFFF;
+      bool has_cid = false;
+      if (dev->getManufacturerDataCount() > 0) {
+        std::string md = dev->getManufacturerData(0);
+        if (md.size() >= 2) {
+          cid = (uint16_t)(uint8_t)md[0] | ((uint16_t)(uint8_t)md[1] << 8);
+          has_cid = true;
+        }
+      }
+
+      uint16_t svc16 = 0;
+      bool has_svc = false;
+      if (dev->getServiceUUIDCount() > 0) {
+        NimBLEUUID u = dev->getServiceUUID(0);
+        if (u.bitSize() == 16) {
+          svc16 = u.getNative()->u16.value;
+          has_svc = true;
+        }
+      }
+
+      portENTER_CRITICAL(&s_ble_mux);
+      int idx = -1;
+      int oldest = 0;
+      for (int i = 0; i < s_ble_cnt; ++i) {
+        if (memcmp(s_ble_devs[i].mac, mac, 6) == 0) { idx = i; break; }
+        if (s_ble_devs[i].last_seen_ms < s_ble_devs[oldest].last_seen_ms) oldest = i;
+      }
+      if (idx < 0) {
+        if (s_ble_cnt < BLE_SCAN_CAP) idx = s_ble_cnt++;
+        else                          idx = oldest;
+        memset(&s_ble_devs[idx], 0, sizeof(BleScanDev));
+        memcpy(s_ble_devs[idx].mac, mac, 6);
+        s_ble_devs[idx].company_id = 0xFFFF;
+      }
+      BleScanDev &d = s_ble_devs[idx];
+      d.addr_type = dev->getAddressType();
+      d.rssi = (int8_t)dev->getRSSI();
+      d.adv_count++;
+      d.last_seen_ms = now;
+      if (dev->haveName()) {
+        std::string nm = dev->getName();
+        if (!nm.empty()) {
+          strncpy(d.name, nm.c_str(), sizeof(d.name) - 1);
+          d.name[sizeof(d.name) - 1] = 0;
+          d.has_name = true;
+        }
+      }
+      if (has_cid) { d.company_id = cid; d.has_company = true; }
+      if (has_svc) { d.svc_uuid16 = svc16; d.has_svc16 = true; }
+      portEXIT_CRITICAL(&s_ble_mux);
+    }
+  };
+  static DeckScanCallbacks s_scan_cb;
+
+  bool ble_scan_start() {
+    if (s_ble_scanning) return true;
+    bt_ble_stop();  // free NimBLE if BleKeyboard was active
+    if (!NimBLEDevice::getInitialized()) {
+      NimBLEDevice::init("");
+    }
+    NimBLEScan *scan = NimBLEDevice::getScan();
+    if (!scan) return false;
+    scan->setAdvertisedDeviceCallbacks(&s_scan_cb, true);
+    scan->setActiveScan(true);   // request Scan Response so device names appear
+    scan->setInterval(97);
+    scan->setWindow(49);
+    scan->setMaxResults(0);      // callback-only, don't buffer duplicates in NimBLE
+    if (!scan->start(0, nullptr, false)) return false;
+    s_ble_scanning = true;
+    return true;
+  }
+
+  void ble_scan_stop() {
+    if (!s_ble_scanning) return;
+    NimBLEScan *scan = NimBLEDevice::getScan();
+    if (scan) scan->stop();
+    NimBLEDevice::deinit(false);
+    s_ble_scanning = false;
+  }
+
+  bool ble_scan_active() { return s_ble_scanning; }
+
+  void ble_scan_clear() {
+    portENTER_CRITICAL(&s_ble_mux);
+    s_ble_cnt = 0;
+    portEXIT_CRITICAL(&s_ble_mux);
+  }
+
+  int ble_scan_snapshot(BleScanDev *out, int max_out) {
+    if (!out || max_out <= 0) return 0;
+    portENTER_CRITICAL(&s_ble_mux);
+    int n = (s_ble_cnt < max_out) ? s_ble_cnt : max_out;
+    memcpy(out, s_ble_devs, n * sizeof(BleScanDev));
+    portEXIT_CRITICAL(&s_ble_mux);
+    return n;
+  }
+
+  const char *ble_company_name(uint16_t id) {
+    switch (id) {
+      case 0x004C: return "Apple";
+      case 0x0006: return "Microsoft";
+      case 0x00E0: return "Google";
+      case 0x0075: return "Samsung";
+      case 0x038F: return "Xiaomi";
+      case 0x0157: return "Huami/Amaz";
+      case 0x0969: return "SwitchBot";
+      case 0x0499: return "Ruuvi";
+      case 0x02E5: return "Espressif";
+      case 0x0059: return "Nordic";
+      case 0x000D: return "Texas Inst";
+      case 0x000A: return "Qualcomm";
+      case 0x0087: return "Garmin";
+      case 0x012D: return "Sony";
+      case 0x009E: return "Bose";
+      case 0x067C: return "Tile";
+      case 0x8801: return "Govee";
+      default:     return nullptr;
+    }
+  }
 }

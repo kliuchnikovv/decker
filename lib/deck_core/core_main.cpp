@@ -1,6 +1,8 @@
 // deck_setup()/deck_loop() — the former setup()/loop() bodies.
 // (Relocated from src/main.cpp ~2468-2574.)
 #include "deck_core_internal.h"
+#include "sleep_policy.h"
+#include "app_switcher.h"
 #include <Wire.h>
 #include <libssh_esp32.h>
 #include <esp_sleep.h>            // light/deep sleep + wake sources
@@ -51,7 +53,7 @@ namespace deck { void request_render() { dirty = true; } }
 static uint32_t last_render_ms = 0;
 // After a button-wake, ignore the still-held press so it doesn't instantly
 // re-trigger sleep; cleared once the button is released.
-static bool btn_ignore_hold = false;
+static deck::SleepBtnState sleep_btn;
 
 // ---------------------------------------------------------------------------
 //   POWER / SLEEP  (config here so Settings can edit it; kept next to loop
@@ -83,19 +85,30 @@ static void enter_light_sleep()
 {
   deck::sleep_anim_enter();     // falling-asleep transition; leaves the rest cat on the panel
   delay(60);                    // let the final frame latch before the MCU halts
+
+  // Park the panel in LPM and HOLD its pins: light sleep powers the TOP domain
+  // down, and an un-held RST pad would reset the ST7305 - which blanks the
+  // panel (its power-on default is "display off") and loses the cat frame.
+  deck_screen_sleep_prepare();
+
   gpio_wakeup_enable((gpio_num_t)PIN_SLEEP_BTN, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
   esp_light_sleep_start();                        // wakes only on the BOOT button
   gpio_wakeup_disable((gpio_num_t)PIN_SLEEP_BTN);
+
+  // The panel may have been reset while we were asleep - bring it back to a
+  // known-good state (HPM + display on) BEFORE the wake animation paints.
+  deck_screen_sleep_resume();
+
   deck::sleep_anim_wake();      // startle on resume, then hand back to the UI
-  last_activity_ms = millis(); dirty = true; btn_ignore_hold = true;  // resume
+  last_activity_ms = millis(); dirty = true; sleep_btn.on_wake();  // resume
 }
 
 static void pwr_begin()
 {
   pwr_cfg_load();
-  pinMode(PIN_SLEEP_BTN, INPUT_PULLUP);      // BOOT: sleep
-  pinMode(PIN_DICTATE_BTN, INPUT_PULLUP);    // KEY: dictation
+  pinMode(PIN_SLEEP_BTN, INPUT_PULLUP);      // BOOT: sleep (active-low)
+  pinMode(PIN_DICTATE_BTN, INPUT_PULLUP);    // KEY: active-low (usable when C6 is in Sniffer role)
   last_activity_ms = millis();
 }
 
@@ -143,29 +156,45 @@ void deck_setup()
   launcher_render();
 }
 
+// Deliver a key to the current app (or the launcher). This is the single
+// path every key takes -- the CardKB, the scroll wheel and the USB console's
+// "app key" injection all funnel through here, so an app's exit handling
+// (handle_key returning false -> exit() callback -> launcher) happens the same
+// way regardless of the key's source.
+static void deck_dispatch_key(uint8_t k)
+{
+  // CardKB Fn+Esc (0x80): global Command Palette.
+  if (k == 0x80) {
+    palette_toggle();
+    dirty = true;
+    return;
+  }
+  if (palette_is_open()) {
+    palette_key(k);
+    dirty = true;
+    return;
+  }
+  if (current_app >= 0 && k == CK_ESC) {
+    bool kept = deck_app_list()[current_app]->handle_key(k);
+    if (!kept) {
+      // Explicit exit: tear down and remove from suspended list.
+      if (deck_app_list()[current_app]->exit) deck_app_list()[current_app]->exit();
+      current_app = -1;
+    }
+  } else if (current_app < 0) {
+    launcher_key(k);
+  } else {
+    deck_app_list()[current_app]->handle_key(k);
+  }
+  dirty = true;
+}
+
 void deck_loop()
 {
   static uint8_t  repeat_key = 0;
   static uint32_t repeat_next_ms = 0;
   static uint8_t  last_tap_key = 0;
   static uint32_t last_tap_ms = 0;
-
-  auto dispatch_key = [](uint8_t k) {
-    if (current_app >= 0 && k == CK_ESC) {
-      bool kept = deck_app_list()[current_app]->handle_key(k);
-      if (!kept) {
-        // Let the app release whatever it claimed before the launcher takes
-        // over (e.g. app-sniffer frees the GPIO43/44 pads it muxed to UART).
-        if (deck_app_list()[current_app]->exit) deck_app_list()[current_app]->exit();
-        current_app = -1;
-      }
-    } else if (current_app < 0) {
-      launcher_key(k);
-    } else {
-      deck_app_list()[current_app]->handle_key(k);
-    }
-    dirty = true;
-  };
 
   serial_poll();              // USB-serial REPLs: "ts ...", "wifi ...", "app ..."
   c6_status_poll();          // refresh cached C6 WiFi/VPN status (self-gated to ~3s)
@@ -184,40 +213,41 @@ void deck_loop()
         uint8_t synth = (wd < 0) ? KEY_WHEEL_UP : KEY_WHEEL_DOWN;
         int steps = wd < 0 ? -wd : wd;
         if (steps > 8) steps = 8;     // clamp bursts so a big flick doesn't hang the UI
-        for (int i = 0; i < steps; i++) dispatch_key(synth);
+        for (int i = 0; i < steps; i++) deck_dispatch_key(synth);
       }
-      if (wc) dispatch_key(KEY_ENTER);
+      if (wc) deck_dispatch_key(KEY_ENTER);
     }
   }
 
-  Wire.requestFrom((uint8_t)CARDKB_ADDR, (uint8_t)1);
-  if (Wire.available()) {
+  for (int cardkb_burst = 0; cardkb_burst < 4; cardkb_burst++) {
+    Wire.requestFrom((uint8_t)CARDKB_ADDR, (uint8_t)1);
+    if (!Wire.available()) break;
     uint8_t k = Wire.read();
-    if (k != 0) {
-      uint32_t now = millis();
-      last_activity_ms = now;                 // keypress resets the idle-sleep timer
-      Serial.printf("[key] 0x%02X  +%lums\r\n", k, (unsigned long)(now - last_tap_ms));
+    if (k == 0) break;
 
-      // Any physical press cancels an in-flight synthesized repeat.
-      repeat_key = 0;
+    uint32_t now = millis();
+    last_activity_ms = now;                 // keypress resets the idle-sleep timer
+    Serial.printf("[key] 0x%02X  +%lums\r\n", k, (unsigned long)(now - last_tap_ms));
 
-      // Double-tap (same key within 300ms) starts repeat — but not for Esc, nor
-      // Tab/Space, whose double-tap arms the Ctrl/Shift modifiers in the SSH app.
-      if (k != CK_ESC && k != 0x09 && k != 0x20 &&
-          k == last_tap_key && (now - last_tap_ms) < 300) {
-        repeat_key = k;
-        repeat_next_ms = now + 200;      // first repeat after 200ms
-      }
-      last_tap_key = k;
-      last_tap_ms = now;
+    // Any physical press cancels an in-flight synthesized repeat.
+    repeat_key = 0;
 
-      dispatch_key(k);
+    // Double-tap (same key within 300ms) starts repeat — but not for Esc, nor
+    // Tab/Space, whose double-tap arms the Ctrl/Shift modifiers in the SSH app.
+    if (k != CK_ESC && k != 0x09 && k != 0x20 &&
+        k == last_tap_key && (now - last_tap_ms) < 300) {
+      repeat_key = k;
+      repeat_next_ms = now + 200;      // first repeat after 200ms
     }
+    last_tap_key = k;
+    last_tap_ms = now;
+
+    deck_dispatch_key(k);
   }
 
   // Synthesized auto-repeat while no new key comes in.
   if (repeat_key && millis() >= repeat_next_ms) {
-    dispatch_key(repeat_key);
+    deck_dispatch_key(repeat_key);
     repeat_next_ms = millis() + 100;      // 10Hz
   }
 
@@ -237,53 +267,69 @@ void deck_loop()
 
   // BOOT button (GPIO0): a tap enters light sleep; the same button wakes, and the
   // press that woke us is ignored until released. (Deep sleep removed.)
-  static uint32_t btn_down_ms = 0;
-  {
-    bool down = (digitalRead(PIN_SLEEP_BTN) == LOW);
-    uint32_t now = millis();
-    if (btn_ignore_hold) {
-      if (!down) btn_ignore_hold = false;          // wake-press released -> resume normal
-      btn_down_ms = 0;
-    } else if (down) {
-      if (btn_down_ms == 0) { btn_down_ms = now; last_activity_ms = now; }
-    } else if (btn_down_ms != 0) {                  // released
-      uint32_t held = now - btn_down_ms;
-      btn_down_ms = 0;
-      if (held > 40) enter_light_sleep();
-    }
+  if (sleep_btn.update(digitalRead(PIN_SLEEP_BTN) == LOW, millis(), &last_activity_ms)) {
+    enter_light_sleep();
   }
-
-  // KEY button (GPIO18): free for now — dictation (voice STT) is disabled pending
-  // a lighter transport (the SSH-exec approach exhausted RAM alongside mosh).
-  // Intentionally not wired to anything, so a press does nothing (no stray key).
 
   // Idle sleep: light sleep after the timeout.
   uint32_t idle = millis() - last_activity_ms;
-  if (pwr_light_s && idle > (uint32_t)pwr_light_s * 1000) enter_light_sleep();
+  if (deck::should_enter_light_sleep(idle, pwr_light_s)) enter_light_sleep();
 
-  if (millis() - last_render_ms > 1000) {
+  if (millis() - last_render_ms > deck::idle_render_interval_ms(current_app)) {
     last_render_ms = millis();
     dirty = true;
   }
 
-  if (dirty) {
-    dirty = false;
-    if (current_app < 0) launcher_render();
-    else                 deck_app_list()[current_app]->render();
-  }
+  if (toast_tick()) dirty = true;
 
-  // ST7305 ghost-buster. The only clearing method that actually works is a
-  // panel-wide inversion flash — ugly if it fires DURING a scroll. Fire it
-  // ONCE per activity burst, after things have settled (~1.2s since the last
-  // keypress / wheel tick). last_activity_ms is updated by every input event.
+  // Background state watchers -> Toast notifications (skip initial boot settle).
   {
-    static uint32_t ghost_bust_at = 0;
-    if (last_activity_ms > ghost_bust_at &&
-        millis() - last_activity_ms > 1200) {
-      ghost_bust_at = last_activity_ms;
-      deck_screen_ghost_bust();
+    static bool init = false;
+    static bool prev_wifi = false, prev_vpn = false, low_bat_warned = false;
+    const c6_status_t *cs = c6_status_cached();
+    bool wifi_ok = net_link_up() && cs && cs->wifi_up;
+    bool vpn_ok  = deck::vpn_is_up();
+    if (!init && millis() > 8000) {
+      init = true;
+      prev_wifi = wifi_ok;
+      prev_vpn  = vpn_ok;
+    } else if (init) {
+      if (wifi_ok != prev_wifi) {
+        prev_wifi = wifi_ok;
+        deck::toast(wifi_ok ? "WiFi connected" : "WiFi disconnected", 2500, wifi_ok);
+      }
+      if (vpn_ok && !prev_vpn) {
+        deck::toast("Tailscale connected", 2500, true);
+      }
+      prev_vpn = vpn_ok;
+      if (bat_pct >= 0 && bat_pct <= 15 && !bat_charging) {
+        if (!low_bat_warned) {
+          low_bat_warned = true;
+          deck::toast("Battery low!", 3500, true);
+        }
+      } else if (bat_pct > 20 || bat_charging) {
+        low_bat_warned = false;
+      }
     }
   }
+
+  if (dirty) {
+    dirty = false;
+    if (palette_is_open())     palette_render();
+    else if (current_app < 0)  launcher_render();
+    else                       deck_app_list()[current_app]->render();
+    if (toast_active())        toast_draw();
+  }
+
+  // ST7305 ghost-buster disabled for now (periodic inversion flash).
+  // {
+  //   static uint32_t ghost_bust_at = 0;
+  //   if (last_activity_ms > ghost_bust_at &&
+  //       millis() - last_activity_ms > 1200) {
+  //     ghost_bust_at = last_activity_ms;
+  //     deck_screen_ghost_bust();
+  //   }
+  // }
 
   delay(5);
 }
@@ -320,8 +366,11 @@ static void app_serial_exec(const String &line)
     long v = strtol(h.c_str(), nullptr, 16);
     uint8_t k = (uint8_t)v;
     Serial.printf("[app] key 0x%02X -> app %d\r\n", k, current_app);
-    if (current_app >= 0) deck_app_list()[current_app]->handle_key(k);
-    else                 launcher_key(k);
+    // Route through the same dispatch as a real keypress, so the app's exit
+    // path runs: an Esc handler returning false must actually leave the app
+    // (and call its exit() callback). Calling handle_key() directly skipped
+    // that, so an injected Esc could never close the app.
+    deck_dispatch_key(k);
     dirty = true;
     return;
   }
@@ -329,8 +378,7 @@ static void app_serial_exec(const String &line)
     long v = strtol(rest.substring(7).c_str(), nullptr, 10);
     uint8_t k = (uint8_t)v;
     Serial.printf("[app] key %d -> app %d\r\n", (int)k, current_app);
-    if (current_app >= 0) deck_app_list()[current_app]->handle_key(k);
-    else                 launcher_key(k);
+    deck_dispatch_key(k);
     dirty = true;
     return;
   }
@@ -351,9 +399,64 @@ static void app_serial_exec(const String &line)
 // saves reflashing the S3 just to pick the new transport up.
 static void reboot_serial_exec(const String &line)
 {
+  if (line == "palette") { palette_toggle(); dirty = true; return; }
+  if (line == "gpio18")  { Serial.printf("[gpio18] val=%d\r\n", digitalRead(PIN_DICTATE_BTN)); return; }
   if (line != "reboot") return;
   Serial.printf("[reboot] restarting\r\n");
   Serial.flush();
   delay(100);
   ESP.restart();
+}
+
+void deck_request_sleep()
+{
+  enter_light_sleep();
+}
+
+static deck::AppSwitcher g_switcher;
+
+bool deck_app_is_suspended(int app_idx)
+{
+  return g_switcher.is_suspended(app_idx);
+}
+
+void deck_close_app(int app_idx)
+{
+  auto &list = deck_app_list();
+  if (app_idx < 0 || app_idx >= (int)list.size()) return;
+  if (app_idx == current_app) {
+    if (list[app_idx]->exit) list[app_idx]->exit();
+    current_app = -1;
+  } else if (g_switcher.remove(app_idx)) {
+    if (list[app_idx]->exit) list[app_idx]->exit();
+  }
+  dirty = true;
+}
+
+void deck_switch_app(int app_idx, bool suspend_current)
+{
+  auto &list = deck_app_list();
+  if (current_app >= 0 && current_app < (int)list.size() && current_app != app_idx) {
+    if (suspend_current) {
+      if (list[current_app]->suspend) list[current_app]->suspend();
+      int evicted = g_switcher.suspend(current_app);
+      if (evicted >= 0 && evicted < (int)list.size() && list[evicted]->exit) {
+        list[evicted]->exit();
+      }
+    } else {
+      if (list[current_app]->exit) list[current_app]->exit();
+      g_switcher.remove(current_app);
+    }
+  }
+  if (app_idx < 0 || app_idx >= (int)list.size()) {
+    current_app = -1;
+  } else {
+    current_app = app_idx;
+    if (g_switcher.remove(app_idx)) {
+      if (list[current_app]->resume) list[current_app]->resume();
+    } else {
+      list[current_app]->enter();
+    }
+  }
+  dirty = true;
 }

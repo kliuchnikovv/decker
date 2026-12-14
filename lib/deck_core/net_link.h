@@ -48,7 +48,13 @@ net_link_state_t net_link_state(void);
 //
 // Returns true when the request was delivered; false when it could not be
 // (no PPP link, or the deck is already in sniffer role).
-bool net_link_request_sniffer(void);
+bool net_link_request_sniffer(bool start_listener = true);
+
+// Ask the C6 to switch back to the gateway role. Used from sniffer role,
+// where the control channel is unavailable (it rides on the PPP link, and in
+// sniffer role there is no PPP server): the request goes out over the UART,
+// which is bidirectional.
+bool net_link_request_gateway(void);
 
 // True once the C6 has announced (over the wire) that it is in sniffer role.
 bool net_link_c6_is_sniffer(void);

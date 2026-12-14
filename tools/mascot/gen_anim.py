@@ -1,63 +1,233 @@
 #!/usr/bin/env python3
-# Mascot animator — takes the single base cat frame (lib/deck_core/cat48.h) and
-# derives a small looping animation from it: a subtle head nod + a tail-tip
-# flick. Emits lib/deck_core/cat48_anim.h (48x48, row-major, MSB-first, 1=ink;
-# consumed by u8g2 drawBitmap in mascot.cpp).
+# Mascot animator — cohesive 48x48 (24x24 chunky 2x2 texels) sitting calico cat
+# + 2-paw Bongo/waving mode in lib/deck_core/cat48_anim.h:
+#   0: sitting idle
+#   1: sitting tail wag up
+#   2: sitting tail wag out
+#   3: sitting blink (- -)
+#   4: sitting ear twitch
+#   5: sitting happy purr (^ ^)
+#   6: 2-paw bongo both UP
+#   7: 2-paw bongo LEFT slap, right up
+#   8: 2-paw bongo RIGHT slap, left up
+#   9: 2-paw bongo both SLAP
 #
-# The base frame is drawn/owned elsewhere; this tool only transforms it, so the
-# animation always matches whatever cat48.h currently holds.
-#
-# Usage (from repo root):
-#   python3 tools/mascot/gen_anim.py            # print all frames as ASCII
-#   python3 tools/mascot/gen_anim.py --json out.json
-#   python3 tools/mascot/gen_anim.py --emit     # write lib/deck_core/cat48_anim.h
-#
-# Tuning: HEAD_MAXY / TIP_MAXY / TIP_X below, and the `plan` list of
-# (head_off, tail_off) per frame. Only the free upper tail tip moves, so the
-# tail never detaches from the body at its base/join.
-import os, re, sys, json
+# Usage: python3 tools/mascot/gen_anim.py --emit
+import os, sys, json
 
-ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-SRC    = os.path.join(ROOT, "lib", "deck_core", "cat48.h")
-OUT    = os.path.join(ROOT, "lib", "deck_core", "cat48_anim.h")
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+OUT  = os.path.join(ROOT, "lib", "deck_core", "cat48_anim.h")
+GW, GH = 24, 24
 W, H, STR = 48, 48, 6
 
-HEAD_MAXY = 23      # rows 0..23 = head/ears/face (shifted down for the nod)
-TIP_MAXY  = 34      # only the free upper curl (rows <=TIP_MAXY, x>=TIP_X) wags,
-TIP_X     = 39      # keeping the tail riser + body join fixed (no detach)
+IDLE = [
+"........................", # 00
+"........................", # 01
+"........................", # 02
+"....##............##....", # 03
+"...####..........####...", # 04
+"...#####........#####...", # 05
+"...##..##########..##...", # 06
+"...##..............##...", # 07
+"..##................##..", # 08
+"..##...##......##...##..", # 09
+"..##...##..##..##...##..", # 10
+"..##......####......##..", # 11
+"...##..............##...", # 12
+"....################....", # 13
+"....##.....##.....##....", # 14
+"...##..............##...", # 15
+"...##..............##...", # 16
+"...##..............##...", # 17
+"...##...#......#...##...", # 18
+"...##...#......#...#####", # 19
+"...##...#......#...##.##", # 20
+"...##...#......#...####.", # 21
+"....##################..", # 22
+"........................", # 23
+]
 
-# (head_off, tail_off) per frame — the idle loop.
-plan = [(0, 0), (0, 1), (1, 1), (1, 0), (1, -1), (0, -1)]
+BONGO_BOTH_UP = [
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"....##............##....",
+"...####..........####...",
+"...#####........#####...",
+"...##...########...##...",
+"..##................##..",
+"..##...##......##...##..",
+"..##...##..##..##...##..",
+"..##......####......##..",
+".####..............####.",
+"##..##............##..##",
+"#....#............#....#",
+"##..##............##..##",
+".####..............####.",
+"..####################..",
+"........................",
+"........................",
+]
 
+BONGO_LEFT_SLAP = [
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"....##............##....",
+"...####..........####...",
+"...#####........#####...",
+"...##...########...##...",
+"..##................##..",
+"..##...##......##...##..",
+"..##...##..##..##...##..",
+"..##......####......##..",
+"..##...............####.",
+"..##..............##..##",
+"..##..####........#....#",
+"..##.##..##.......##..##",
+"..####....##.......####.",
+"..####################..",
+"........................",
+"........................",
+]
 
-def load_base():
-    bs = [int(x, 16) for x in re.findall(r'0x[0-9a-fA-F]+', open(SRC).read())]
-    return [[(bs[y * STR + x // 8] >> (7 - (x % 8))) & 1 for x in range(W)] for y in range(H)]
+BONGO_RIGHT_SLAP = [
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"....##............##....",
+"...####..........####...",
+"...#####........#####...",
+"...##...########...##...",
+"..##................##..",
+"..##...##......##...##..",
+"..##...##..##..##...##..",
+"..##......####......##..",
+".####...............##..",
+"##..##..............##..",
+"#....#........####..##..",
+"##..##.......##..##.##..",
+".####.......##....####..",
+"..####################..",
+"........................",
+"........................",
+]
 
+BONGO_BOTH_SLAP = [
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"........................",
+"....##............##....",
+"...####..........####...",
+"...#####........#####...",
+"...##...########...##...",
+"..##................##..",
+"..##...##......##...##..",
+"..##......####......##..",
+"..##................##..",
+"..##................##..",
+"..##..####....####..##..",
+"..##.##..##..##..##.##..",
+"..####....####....####..",
+"..####################..",
+"........................",
+"........................",
+]
 
-def frame(base, head_off, tail_off):
-    g = [[0] * W for _ in range(H)]
-    for y in range(H):
-        for x in range(W):
-            if y <= HEAD_MAXY:
-                continue
-            if y <= TIP_MAXY and x >= TIP_X:
-                continue
-            g[y][x] = base[y][x]
-    for y in range(HEAD_MAXY + 1):                 # head nod
-        for x in range(W):
-            if base[y][x]:
-                ny = y + head_off
-                if 0 <= ny < H:
-                    g[ny][x] = 1
-    for y in range(TIP_MAXY + 1):                  # tail-tip flick
-        for x in range(TIP_X, W):
-            if base[y][x]:
-                nx = x + tail_off
-                if 0 <= nx < W:
-                    g[y][nx] = 1
+def set_xy(g, x, y, ch='#'):
+    if 0 <= x < GW and 0 <= y < GH:
+        r = list(g[y]); r[x] = ch; g[y] = "".join(r)
+
+def with_calico(g):
+    out = list(g)
+    for y, xs in [(4, [18,19]), (5, [17,18,19,20]), (6, [17,18,19])]:
+        for x in xs: set_xy(out, x, y, '#')
+    for y, xs in [(19, [21,22,23]), (20, [22])]:
+        for x in xs: set_xy(out, x, y, '#')
+    return out
+
+def clear_tail(g):
+    for y in range(18, 22):
+        for x in range(19, 24): set_xy(g, x, y, '.')
+
+def make_tail_up(base):
+    g = list(base)
+    clear_tail(g)
+    for x, y in [(19,19),(19,20),(19,21),(20,19),(20,20),(21,18),(21,19),(22,16),(22,17),(22,18),(23,16),(23,17)]:
+        set_xy(g, x, y, '#')
     return g
 
+def make_tail_out(base):
+    g = list(base)
+    clear_tail(g)
+    for x, y in [(19,20),(19,21),(20,20),(20,21),(21,20),(21,21),(22,20),(22,21),(23,19),(23,20)]:
+        set_xy(g, x, y, '#')
+    return g
+
+def make_blink(base):
+    g = list(base)
+    for x in (7,8,15,16): set_xy(g, x, 9, '.')
+    for x in (7,8,15,16): set_xy(g, x, 10, '#')
+    return g
+
+def make_ear_twitch(base):
+    g = list(base)
+    for y in (3, 4):
+        for x in (17, 18, 19, 20): set_xy(g, x, y, '.')
+    for x in (17, 18, 19, 20): set_xy(g, x, 5, '#')
+    return g
+
+def make_purr(base):
+    g = list(base)
+    for x in (7,8,15,16): set_xy(g, x, 9, '.'); set_xy(g, x, 10, '.')
+    for x, y in [(6,10),(7,9),(8,9),(9,10), (14,10),(15,9),(16,9),(17,10)]:
+        set_xy(g, x, y, '#')
+    return make_tail_up(g)
+
+def upscale2(grid24):
+    g = [[0] * W for _ in range(H)]
+    for y in range(GH):
+        for x in range(GW):
+            if grid24[y][x] == '#':
+                g[y*2][x*2] = g[y*2][x*2+1] = g[y*2+1][x*2] = g[y*2+1][x*2+1] = 1
+    return g
+
+def build_frames():
+    cal = with_calico(IDLE)
+    raw = [
+        cal,                    # 0: sitting idle
+        make_tail_up(cal),      # 1: sitting tail wag up
+        make_tail_out(cal),     # 2: sitting tail wag out
+        make_blink(cal),        # 3: sitting blink
+        make_ear_twitch(cal),   # 4: sitting ear twitch
+        make_purr(cal),         # 5: sitting purr ^ ^
+        BONGO_BOTH_UP,          # 6: 2-paw bongo both up
+        BONGO_LEFT_SLAP,        # 7: 2-paw bongo left slap
+        BONGO_RIGHT_SLAP,       # 8: 2-paw bongo right slap
+        BONGO_BOTH_SLAP,        # 9: 2-paw bongo both slap
+    ]
+    return [upscale2(r) for r in raw]
 
 def to_bytes(g):
     out = []
@@ -66,20 +236,16 @@ def to_bytes(g):
             b = 0
             for bit in range(8):
                 x = bx * 8 + bit
-                if x < W and g[y][x]:
-                    b |= (1 << (7 - bit))          # MSB-first (drawBitmap)
+                if x < W and g[y][x]: b |= (1 << (7 - bit))
             out.append(b)
     return out
 
-
 def main():
-    base = load_base()
-    frames = [frame(base, h, t) for (h, t) in plan]
-
+    frames = build_frames()
     if "--emit" in sys.argv:
         with open(OUT, "w") as f:
-            f.write("// AUTO-GENERATED by tools/mascot/gen_anim.py from cat48.h — do not edit.\n")
-            f.write("// 48x48 MSB-first frames (u8g2 drawBitmap). Head nod + tail-tip flick.\n")
+            f.write("// AUTO-GENERATED by tools/mascot/gen_anim.py — do not edit.\n")
+            f.write("// 48x48 (24x24 chunky 2x2) sitting calico cat + 2-paw bongo.\n")
             f.write("#pragma once\n#include <stdint.h>\n\n")
             f.write(f"#define CAT48_W 48\n#define CAT48_H 48\n#define CAT48_STRIDE {STR}\n")
             f.write(f"#define CAT48_FRAMES {len(frames)}\n\n")
@@ -91,12 +257,10 @@ def main():
     elif "--json" in sys.argv:
         path = sys.argv[sys.argv.index("--json") + 1]
         json.dump({"w": W, "h": H, "frames": frames}, open(path, "w"))
-        print("wrote", path)
     else:
         for i, g in enumerate(frames):
-            print(f"--- frame {i} head/tail={plan[i]} ---")
+            print(f"--- frame {i} ---")
             print("\n".join("".join("#" if c else "." for c in r) for r in g))
-
 
 if __name__ == "__main__":
     main()

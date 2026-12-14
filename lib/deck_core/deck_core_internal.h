@@ -78,6 +78,11 @@ void deck_loop();
 void deck_screen_begin();   // lcd.begin() + deck::u8g2 = lcd.getU8g2()
 void deck_screen_set_theme(bool dark);   // panel-wide inversion: dark = default look
 void deck_screen_ghost_bust();           // periodic full-panel pixel refresh (ST7305 ghosts)
+// Sleep support: hold the ST7305's pins and switch it to LPM before the MCU
+// sleeps (otherwise the panel resets itself and blanks); restore HPM + display
+// on afterwards. Called from core_main around esp_light_sleep_start().
+void deck_screen_sleep_prepare();
+void deck_screen_sleep_resume();
 
 // status_bar.cpp — shared drawing helpers
 namespace deck {
@@ -224,4 +229,22 @@ void launcher_key(uint8_t k);
 // so every existing app inherits wheel support without touching handle_key.
 void wheel_begin();
 bool wheel_poll(int8_t *out_delta, bool *out_click);
+
+// core_main.cpp — sleep & direct app switch (for Command Palette / App Switcher)
+void deck_request_sleep();
+void deck_switch_app(int app_idx, bool suspend_current = true);   // -1 = launcher
+void deck_close_app(int app_idx);
+bool deck_app_is_suspended(int app_idx);
+
+// toast.cpp — thread-safe Toast overlay
+bool toast_tick();
+bool toast_active();
+void toast_draw();
+
+// palette.cpp — global Command Palette overlay (toggled via KEY / Space)
+bool palette_is_open();
+void palette_toggle();
+void palette_close();
+bool palette_key(uint8_t k);         // returns true while handled
+void palette_render();
 
