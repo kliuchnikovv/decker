@@ -383,6 +383,9 @@ static void emit_frame_line(const frame_msg_t *m) {
 // The deck sends "# role=gateway" to bring the C6 back to being a network
 // gateway. The C6 persists the flag and reboots into that role.
 // ---------------------------------------------------------------------------
+static bool s_auto_scan = false;
+static TickType_t s_last_hop = 0;
+
 static void poll_role_command(void)
 {
   static char line[48];
@@ -394,7 +397,6 @@ static void poll_role_command(void)
     uint8_t c = 0;
     int n = uart_read_bytes(SNIFF_UART_PORT, &c, 1, 0);
     if (n != 1) break;
-    ESP_LOGW(TAG, "UART rx byte 0x%02x", c);
     if (buffered > 0) buffered--;
     if (c == '\n' || c == '\r') {
       if (len > 0) {
@@ -411,6 +413,25 @@ static void poll_role_command(void)
             ESP_LOGW(TAG, "deck confirmed the sniffer role");
             uart_line("# role=sniffer\n");
           }
+        } else if (strcmp(line, "# ch +") == 0) {
+          s_auto_scan = false;
+          hop_channel();
+        } else if (strcmp(line, "# ch -") == 0) {
+          s_auto_scan = false;
+          int ch = esp_ieee802154_get_channel() - 1;
+          if (ch < CH_MIN) ch = CH_MAX;
+          set_channel(ch);
+        } else if (strncmp(line, "# ch ", 5) == 0) {
+          s_auto_scan = false;
+          int ch = atoi(line + 5);
+          set_channel(ch);
+        } else if (strcmp(line, "# scan on") == 0) {
+          s_auto_scan = true;
+          s_last_hop = xTaskGetTickCount();
+          uart_line("# scan=on\n");
+        } else if (strcmp(line, "# scan off") == 0) {
+          s_auto_scan = false;
+          uart_line("# scan=off\n");
         }
         len = 0;
       }
@@ -460,10 +481,14 @@ void c6_sniffer_run(void) {
     }
     prev_btn = cur_btn;
 
-    // A role command from the deck ("# role=gateway" -> become a gateway).
+    // A role or channel command from the deck.
     poll_role_command();
 
     TickType_t now = xTaskGetTickCount();
+    if (s_auto_scan && (now - s_last_hop) >= pdMS_TO_TICKS(250)) {
+      s_last_hop = now;
+      hop_channel();
+    }
     if ((now - last_summary) >= pdMS_TO_TICKS(1000)) {
       last_summary = now;
       char s[48];

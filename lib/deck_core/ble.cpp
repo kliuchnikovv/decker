@@ -96,11 +96,18 @@ namespace deck {
 
       uint16_t cid = 0xFFFF;
       bool has_cid = false;
+      uint8_t msub[4] = {0};
+      uint8_t msub_len = 0;
       if (dev->getManufacturerDataCount() > 0) {
         std::string md = dev->getManufacturerData(0);
         if (md.size() >= 2) {
           cid = (uint16_t)(uint8_t)md[0] | ((uint16_t)(uint8_t)md[1] << 8);
           has_cid = true;
+          size_t rem = md.size() - 2;
+          msub_len = (rem > 4) ? 4 : (uint8_t)rem;
+          for (uint8_t k = 0; k < msub_len; ++k) {
+            msub[k] = (uint8_t)md[2 + k];
+          }
         }
       }
 
@@ -127,6 +134,7 @@ namespace deck {
         memset(&s_ble_devs[idx], 0, sizeof(BleScanDev));
         memcpy(s_ble_devs[idx].mac, mac, 6);
         s_ble_devs[idx].company_id = 0xFFFF;
+        s_ble_devs[idx].first_seen_ms = now;
       }
       BleScanDev &d = s_ble_devs[idx];
       d.addr_type = dev->getAddressType();
@@ -141,7 +149,12 @@ namespace deck {
           d.has_name = true;
         }
       }
-      if (has_cid) { d.company_id = cid; d.has_company = true; }
+      if (has_cid) {
+        d.company_id = cid;
+        d.has_company = true;
+        memcpy(d.mfg_sub, msub, 4);
+        d.mfg_sub_len = msub_len;
+      }
       if (has_svc) { d.svc_uuid16 = svc16; d.has_svc16 = true; }
       portEXIT_CRITICAL(&s_ble_mux);
     }

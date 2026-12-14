@@ -177,7 +177,10 @@ namespace deck {
     char     name[24];
     uint16_t company_id;    // 0xFFFF if none
     uint16_t svc_uuid16;    // 0 if none / non-16bit
+    uint8_t  mfg_sub[4];    // first 4 bytes of manufacturer payload after company_id
+    uint8_t  mfg_sub_len;
     uint32_t adv_count;
+    uint32_t first_seen_ms;
     uint32_t last_seen_ms;
     bool     has_name;
     bool     has_company;
