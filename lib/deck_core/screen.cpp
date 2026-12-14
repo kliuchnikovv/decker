@@ -42,6 +42,13 @@ namespace deck {
     u8g2->drawRBox(16, y_top, SCREEN_W - 32, h, 4);
     u8g2->setDrawColor(0);
   }
+
+  namespace panel_raw {
+    void flush(const uint8_t *packed, int x_off, int y_off, int mapping)
+    {
+      lcd.rawFlush(packed, x_off, y_off, mapping);
+    }
+  }
 }
 
 void deck_screen_begin()

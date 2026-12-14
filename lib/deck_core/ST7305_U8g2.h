@@ -38,6 +38,45 @@ public:
   // which is the deck's default "dark" look; setInvert(false) is the light theme.
   void setInvert(bool on);
 
+  // --- raw 1bpp frame path --------------------------------------------------
+  // The u8g2 path draws tile-by-tile (38x50 tiles). A full-screen 1bpp frame
+  // (e.g. a game) is cheaper written directly into the controller's GRAM as one
+  // packed buffer, bypassing u8g2 entirely.
+  //
+  // Panel geometry in the controller's NATIVE orientation: 300 wide, 400 tall.
+  // Each byte holds a 4(x) x 2(y) block of pixels; the buffer is row-major over
+  // those blocks:
+  //
+  //     index = (y / 2) * 75 + (x / 4)
+  //     bit   = 7 - ((x % 4) * 2 + (y % 2))
+  //
+  // (300/4) * (400/2) = 75 * 200 = 15000 bytes = 300*400/8, as it must be for 1bpp.
+  //
+  // The pack is in the controller's native (portrait) frame. A landscape
+  // 400x300 image is written by transposing: panel (px,py) = (dy,dx).
+  //
+  // Bit 0 = ink (black), bit 1 = background -- the panel's inversion is OFF by
+  // default (0x20), so a 0 bit is white.
+  static constexpr int RAW_W = 300, RAW_H = 400;
+  static constexpr int RAW_ROW_BYTES = RAW_W / 4;             // 75
+  static constexpr int RAW_ROWS      = RAW_H / 2;              // 200
+  static constexpr int RAW_FB_BYTES  = RAW_ROW_BYTES * RAW_ROWS;  // 15000
+
+  // Write a packed 15000-byte frame to the panel.
+  //
+  // `mapping` selects the pixel mapping, mirroring the reference Doom port:
+  //   bit0 = mirror X, bit1 = invert Y.
+  // Mapping 1 (mirror X, no Y flip) is what a landscape 400x300 source needs,
+  // because transposing alone yields a mirrored image.
+  //
+  // The controller does NOT auto-increment from the end of one row into the
+  // next, so the frame is written row by row (RASET per row). A single flat
+  // transfer smears the image into vertical striping -- that was measured on
+  // glass, twice, and is not a preference.
+  //
+  // `x_off`/`y_off` shift the write window in native (portrait) coordinates.
+  void rawFlush(const uint8_t *packed, int x_off = 0, int y_off = 0, int mapping = 1);
+
   // --- power / sleep -------------------------------------------------------
   // HPM (0x38) = panel self-refreshes at ~32 Hz; LPM (0x39) = ~1 Hz. The image
   // in GRAM is unchanged by the switch, so LPM is what we want while the deck

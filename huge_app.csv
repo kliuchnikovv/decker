@@ -1,9 +1,42 @@
-# Deck partition table (16MB flash) — mirrors arduino-esp32's bundled
-# huge_app.csv, which was used under the plain-arduino build. Under the A3
-# espidf framework the CSV must live at the project root.
+# Deck partition table (16MB flash).
+#
+# Layout (16 MB total):
+#
+#   0x00000  partition table (0x1000)
+#   0x09000  nvs          (0x5000)
+#   0x0E000  otadata      (0x2000)
+#   0x10000  app0        (0x300000 = 3 MB)   -- the firmware
+#   0x310000 sttmodel    (0x7E0000 = 8.06 MB) -- the Oído STT weights (7.22 MB)
+#   0xAF0000 wad         (0x500000 = 5 MB)    -- doom1.wad, memory-mapped
+#   0xFF0000 coredump    (0x10000)
+#
+# The deck never mounts a SPIFFS/LittleFS filesystem, so the old unused
+# "spiffs" region is split between the two data payloads that need it:
+#
+#   * sttmodel -- the Oído speech-recognition weights (oido_v2b.tnm, 5.93 MB)
+#     plus the language model (oido_v2.tlm, 1.29 MB), memory-mapped read-only.
+#     They cost no RAM. See docs/superpowers/plans/2026-12-14-offline-stt.md.
+#
+#   * wad -- the Doom IWAD. Shareware DOOM1.WAD is 4,196,020 bytes; a 4 MiB
+#     partition holds 4,194,304, so the shareware file overflows it by 1,716
+#     bytes. 5 MB is the next size up that keeps the following partition
+#     aligned. Doom reads it through esp_partition_mmap(), so the lumps are
+#     zero-copy and cost no RAM either.
+#
+# Both partitions are 64 KB-aligned on purpose: the ESP32-S3 MMU maps flash in
+# 64 KB pages, so an aligned partition maps without a partial leading page.
+#
+# Partition type 0x42 / subtype 0x06 is the WAD. ESP-IDF reserves partition
+# types 0x00-0x3F for itself and leaves 0x40-0xFE to the application, so 0x42
+# is ours to define.
+#
+# Flash the WAD with:
+#   esptool.py -p <port> write_flash 0xAF0000 doom1.wad
+#
 # Name,     Type, SubType,  Offset,   Size,     Flags
 nvs,        data, nvs,      0x9000,   0x5000,
 otadata,    data, ota,      0xe000,   0x2000,
 app0,       app,  ota_0,    0x10000,  0x300000,
-spiffs,     data, spiffs,   0x310000, 0xCE0000,
+sttmodel,   data, 0x40,     0x310000, 0x7E0000,
+wad,        0x42, 0x06,     0xAF0000, 0x500000,
 coredump,   data, coredump, 0xFF0000, 0x10000,

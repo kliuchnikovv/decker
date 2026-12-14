@@ -244,6 +244,75 @@ void ST7305_U8g2::setInvert(bool on)
   _cmd(on ? 0x21 : 0x20);   // ST7305: 0x21 = inversion on, 0x20 = off
 }
 
+// --- raw 1bpp frame path -----------------------------------------------------
+//
+// The u8g2 path draws tile-by-tile. A full-screen 1bpp frame is cheaper written
+// straight into the controller's GRAM as one packed buffer.
+//
+// The controller's column addresses span 12 pixels each and its row addresses 2
+// lines each, so a window is set in THOSE units, not in pixels.
+//
+// Per-row addressing is REQUIRED, not a preference: the controller does not
+// auto-increment from the end of one row into the start of the next, so a
+// single flat transfer smears the image into vertical striping. That was
+// measured on glass, twice.
+void ST7305_U8g2::rawFlush(const uint8_t *packed, int x_off, int y_off, int mapping)
+{
+  if (!packed) return;
+
+  // Column units: 12 pixels per address unit. Row units: 2 lines per unit.
+  const int COL_UNITS = 12;
+  const int ROW_UNITS = 2;
+
+  int col_start_px = x_off;
+  int col_end_px   = x_off + RAW_W - 1;
+  int row_start_px = y_off;
+  int row_end_px   = y_off + RAW_H - 1;
+
+  if (col_start_px < 0) col_start_px = 0;
+  if (col_end_px   > RAW_W - 1) col_end_px   = RAW_W - 1;
+  if (row_start_px < 0) row_start_px = 0;
+  if (row_end_px   > RAW_H - 1) row_end_px   = RAW_H - 1;
+
+  // The column window, in the controller's units, counted from the RIGHT edge.
+  //
+  // u8g2's own driver (u8x8_d_st7305_custom) expresses the window as
+  // 0x3C - unit, where the unit index counts from the left in 12px units and
+  // 0x3C = 60. Using the SAME arithmetic is the point: the raw path then
+  // lands the image where the u8g2 path does -- which is the one thing that
+  // has visibly worked on this panel.
+  const int LAST_UNIT = 0x3C;    // 60
+  int unit_first = col_start_px / COL_UNITS;
+  int unit_last  = col_end_px   / COL_UNITS;
+  uint8_t col_bounds[2] = {
+    (uint8_t)(LAST_UNIT - unit_last),
+    (uint8_t)(LAST_UNIT - unit_first),
+  };
+
+  digitalWrite(_cs, LOW);
+  _cmd_data(0x2A, col_bounds, sizeof(col_bounds));
+
+  // Rows: 2 lines per unit, so a row unit covers a pair of lines.
+  int row_unit_first = row_start_px / ROW_UNITS;
+  int row_unit_last  = row_end_px   / ROW_UNITS;
+
+  for (int r = row_unit_first; r <= row_unit_last; r++) {
+    uint8_t row_bounds[2] = { (uint8_t)r, (uint8_t)r };
+    _cmd_data(0x2B, row_bounds, sizeof(row_bounds));
+
+    // RAMWR + the row's data must be ONE cs-low sequence: the controller
+    // discards anything fragmented, and a command/data pair needs DC to change
+    // between them.
+    digitalWrite(_cs, LOW);
+    digitalWrite(_dc, LOW);
+    _spi->transfer((uint8_t)0x2C);
+    digitalWrite(_dc, HIGH);
+    _spi->transferBytes((uint8_t *)(packed + (size_t)r * RAW_ROW_BYTES), nullptr, RAW_ROW_BYTES);
+    digitalWrite(_cs, HIGH);
+  }
+  digitalWrite(_cs, HIGH);
+}
+
 void ST7305_U8g2::setPowerMode(bool lpm)
 {
   _cmd(lpm ? 0x39 : 0x38);  // 0x39 = LPM (~1 Hz refresh), 0x38 = HPM (~32 Hz)

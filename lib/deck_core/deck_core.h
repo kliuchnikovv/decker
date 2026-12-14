@@ -50,6 +50,63 @@ namespace deck {
   constexpr int SCREEN_W = 400, SCREEN_H = 300, STATUS_H = 18;
   constexpr int COL_W = 7, ROW_H = 14, LEFT_PAD = 6;
   void draw_status_bar();
+
+  // ---- raw panel path (1bpp full-screen frames) ----
+  // The u8g2 path draws tile-by-tile (38x50 tiles), which suits UI chrome but
+  // is wasteful for a full-screen monochrome frame (e.g. a game). An app that
+  // owns the whole screen writes its frame straight into the controller's GRAM
+  // instead, as one packed 1bpp buffer.
+  //
+  // Panel geometry in the controller's NATIVE orientation: 300 wide, 400 tall.
+  // Each byte holds a 4(x) x 2(y) block of pixels; the buffer is row-major
+  // over those blocks:
+  //
+  //     index = (y / 2) * 75 + (x / 4)
+  //     bit   = 7 - ((x % 4) * 2 + (y % 2))
+  //
+  // (300/4) * (400/2) = 75 * 200 = 15000 bytes = 300*400/8, as 1bpp must be.
+  //
+  // A bit of 0 is background (white) and 1 is ink (black) -- the panel's
+  // inversion is off by default.
+  //
+  // A landscape 400x300 source is written by transposing: panel (px,py) =
+  // (dy,dx). The `mapping` argument selects the pixel mapping:
+  //   bit0 = mirror X, bit1 = invert Y.
+  // Mapping 1 (mirror X, no Y flip) is what a transposed landscape image
+  // needs -- a transpose alone yields a MIRRORED image.
+  namespace panel_raw {
+    constexpr int W = 300, H = 400;
+    constexpr int ROW_BYTES = W / 4;                 // 75
+    constexpr int ROWS      = H / 2;                 // 200
+    constexpr int FB_BYTES  = ROW_BYTES * ROWS;      // 15000
+    constexpr int MAPPING_TRANSPOSE = 1;             // landscape source
+
+    // Write a packed FB_BYTES frame to the panel. Blocks until the transfer
+    // completes.
+    //
+    // `x_off`/`y_off` shift the write window in native (portrait) pixel
+    // coordinates; 0,0 writes the whole panel.
+    void flush(const uint8_t *packed, int x_off = 0, int y_off = 0,
+               int mapping = MAPPING_TRANSPOSE);
+
+    // Set one pixel in a packed buffer, in NATIVE PORTRAIT coordinates
+    // (x 0..299, y 0..399). `black` selects ink rather than background.
+    inline void set_pixel(uint8_t *packed, int x, int y, bool black,
+                          int mapping = MAPPING_TRANSPOSE)
+    {
+      if ((unsigned)x >= W || (unsigned)y >= H) return;
+      if (mapping & 1) x = W - 1 - x;
+      if (mapping & 2) y = H - 1 - y;
+
+      uint32_t index = (uint32_t)(y >> 1) * ROW_BYTES + (uint32_t)(x >> 2);
+      uint8_t  bit   = 7u - (uint8_t)(((x & 3) << 1) + (y & 1));
+      if (black) packed[index] |= (uint8_t)(1u << bit);
+      else       packed[index] &= (uint8_t)~(1u << bit);
+    }
+
+    // Fill a packed buffer with background (all 0 bits).
+    inline void clear(uint8_t *packed) { memset(packed, 0x00, FB_BYTES); }
+  }
   // Cyberdeck OS shared page chrome for apps & Settings:
   // header below status bar (title left, optional pill right, 16px divider at y=54),
   // bottom hint bar (16px divider at y=272, 6x10 hint at y=289), and rounded row bg.
